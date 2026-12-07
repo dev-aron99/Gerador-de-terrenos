@@ -1,0 +1,14 @@
+services:
+  terraforge:
+    build: .
+    container_name: terraforge-mc
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - DATA_DIR=/app/data
+      - STATIC_DIR=/app/static
+      - RUST_LOG=terraforge_backend=info
+    volumes:
+      - ./data:/app/data

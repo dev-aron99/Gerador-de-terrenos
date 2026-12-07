@@ -1,0 +1,713 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  BIOMES,
+  EditorMode,
+  SelectionShape,
+  ViewLayer,
+  ViewportGridResponse,
+} from '../types';
+
+interface Viewport3DProps {
+  grid: ViewportGridResponse | null;
+  viewLayer: ViewLayer;
+  editorMode: EditorMode;
+  brushRadius: number;
+  selection: SelectionShape | null;
+  maxHeightPreview: number | null;
+  showVegetation: boolean;
+  onSelectionChange: (shape: SelectionShape) => void;
+  onBrushStroke: (wx: number, wz: number, targetHeight: number) => void;
+  onCursorMove?: (wx: number, wy: number, wz: number, biomeId: number) => void;
+}
+
+function colorForTemp(t: number): [number, number, number] {
+  const norm = Math.max(0, Math.min(1, (t + 0.5) / 2.2));
+  if (norm < 0.25) {
+    const k = norm / 0.25;
+    return [0.2 + 0.1 * k, 0.45 + 0.4 * k, 0.95];
+  } else if (norm < 0.55) {
+    const k = (norm - 0.25) / 0.3;
+    return [0.3 + 0.5 * k, 0.85, 0.95 - 0.65 * k];
+  } else if (norm < 0.8) {
+    const k = (norm - 0.55) / 0.25;
+    return [0.8 + 0.2 * k, 0.85 - 0.35 * k, 0.3 - 0.2 * k];
+  } else {
+    const k = (norm - 0.8) / 0.2;
+    return [1.0, 0.5 - 0.35 * k, 0.1];
+  }
+}
+
+function colorForElevation(h: number, minY: number, maxY: number, sea: number): [number, number, number] {
+  if (h < sea) {
+    const depth = Math.max(0, Math.min(1, (sea - h) / 40));
+    return [0.06, 0.25 * (1 - depth * 0.7), 0.58 - depth * 0.25];
+  }
+  const t = Math.max(0, Math.min(1, (h - sea) / Math.max(40, maxY - sea)));
+  if (t < 0.25) {
+    const k = t / 0.25;
+    return [0.22 + 0.25 * k, 0.62 + 0.15 * k, 0.25];
+  } else if (t < 0.55) {
+    const k = (t - 0.25) / 0.3;
+    return [0.47 + 0.28 * k, 0.77 - 0.32 * k, 0.25 - 0.05 * k];
+  } else if (t < 0.82) {
+    const k = (t - 0.55) / 0.27;
+    return [0.75 - 0.2 * k, 0.45 + 0.1 * k, 0.2 + 0.35 * k];
+  } else {
+    const k = (t - 0.82) / 0.18;
+    return [0.55 + 0.43 * k, 0.55 + 0.43 * k, 0.55 + 0.45 * k];
+  }
+}
+
+export const Viewport3D: React.FC<Viewport3DProps> = ({
+  grid,
+  viewLayer,
+  editorMode,
+  brushRadius,
+  selection,
+  maxHeightPreview,
+  showVegetation,
+  onSelectionChange,
+  onBrushStroke,
+  onCursorMove,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const terrainMeshRef = useRef<THREE.Mesh | null>(null);
+  const waterMeshRef = useRef<THREE.Mesh | null>(null);
+  const treeTrunkRef = useRef<THREE.InstancedMesh | null>(null);
+  const treeCrownRef = useRef<THREE.InstancedMesh | null>(null);
+  const brushRingRef = useRef<THREE.LineLoop | null>(null);
+  const selectionGroupRef = useRef<THREE.Group | null>(null);
+
+  const gridRef = useRef<ViewportGridResponse | null>(grid);
+  gridRef.current = grid;
+
+  const propsRef = useRef({
+    editorMode,
+    brushRadius,
+    selection,
+    onSelectionChange,
+    onBrushStroke,
+    onCursorMove,
+  });
+  propsRef.current = {
+    editorMode,
+    brushRadius,
+    selection,
+    onSelectionChange,
+    onBrushStroke,
+    onCursorMove,
+  };
+
+  const dragStartRef = useRef<[number, number] | null>(null);
+  const isPaintingRef = useRef(false);
+  const lastStrokeTimeRef = useRef(0);
+  const strokeTargetHeightRef = useRef<number | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; z: number } | null>(null);
+
+  // Sample terrain height cleanly from current grid
+  const sampleHeightAt = (wx: number, wz: number): number => {
+    const g = gridRef.current;
+    if (!g) return 64;
+    const gx = Math.max(0, Math.min(g.width - 1, Math.round((wx - g.origin_x) / g.step)));
+    const gz = Math.max(0, Math.min(g.depth - 1, Math.round((wz - g.origin_z) / g.step)));
+    return g.heights[gz * g.width + gx] ?? g.sea_level;
+  };
+
+  // Initialize Three.js scene once
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#071122');
+    scene.fog = new THREE.FogExp2('#071122', 0.00055);
+    sceneRef.current = scene;
+
+    const camera = new THREE.PerspectiveCamera(
+      55,
+      container.clientWidth / Math.max(1, container.clientHeight),
+      1,
+      8000
+    );
+    camera.position.set(0, 260, 340);
+    cameraRef.current = camera;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    container.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.maxPolarAngle = Math.PI * 0.48;
+    controls.minDistance = 20;
+    controls.maxDistance = 3200;
+    controls.target.set(0, 70, 0);
+    controlsRef.current = controls;
+
+    // Lighting
+    const hemi = new THREE.HemisphereLight('#b9dcff', '#2a241b', 0.82);
+    scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight('#fff2d6', 1.45);
+    sun.position.set(420, 680, 310);
+    scene.add(sun);
+
+    const rim = new THREE.DirectionalLight('#5aa9ff', 0.35);
+    rim.position.set(-400, 220, -350);
+    scene.add(rim);
+
+    // Brush Ring Gizmo
+    const ringPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 48; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      ringPts.push(new THREE.Vector3(Math.cos(a), 0, Math.sin(a)));
+    }
+    const ringGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
+    const ringMat = new THREE.LineBasicMaterial({ color: '#38bdf8', linewidth: 2 });
+    const brushRing = new THREE.LineLoop(ringGeo, ringMat);
+    brushRing.visible = false;
+    scene.add(brushRing);
+    brushRingRef.current = brushRing;
+
+    // Selection Gizmo Group
+    const selGroup = new THREE.Group();
+    scene.add(selGroup);
+    selectionGroupRef.current = selGroup;
+
+    // Raycaster & Pointer Interactions
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    const hitTerrain = (ev: PointerEvent): THREE.Vector3 | null => {
+      const mesh = terrainMeshRef.current;
+      if (!mesh) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(mesh, false);
+      return hits.length > 0 ? hits[0].point : null;
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const pt = hitTerrain(ev);
+      if (!pt) {
+        if (brushRingRef.current) brushRingRef.current.visible = false;
+        return;
+      }
+
+      setHoverInfo({ x: Math.round(pt.x), y: Math.round(pt.y), z: Math.round(pt.z) });
+      const g = gridRef.current;
+      if (g && propsRef.current.onCursorMove) {
+        const gx = Math.max(0, Math.min(g.width - 1, Math.round((pt.x - g.origin_x) / g.step)));
+        const gz = Math.max(0, Math.min(g.depth - 1, Math.round((pt.z - g.origin_z) / g.step)));
+        const b = g.biomes[gz * g.width + gx] ?? 5;
+        propsRef.current.onCursorMove(pt.x, pt.y, pt.z, b);
+      }
+
+      const mode = propsRef.current.editorMode;
+      if (brushRingRef.current) {
+        if (mode === 'brush') {
+          brushRingRef.current.visible = true;
+          const r = propsRef.current.brushRadius;
+          const posAttr = brushRingRef.current.geometry.getAttribute('position') as THREE.BufferAttribute;
+          for (let i = 0; i < 48; i++) {
+            const a = (i / 48) * Math.PI * 2;
+            const px = pt.x + Math.cos(a) * r;
+            const pz = pt.z + Math.sin(a) * r;
+            const py = sampleHeightAt(px, pz) + 1.2;
+            posAttr.setXYZ(i, px, py, pz);
+          }
+          posAttr.needsUpdate = true;
+        } else {
+          brushRingRef.current.visible = false;
+        }
+      }
+
+      if (isPaintingRef.current && mode === 'brush') {
+        const now = performance.now();
+        if (now - lastStrokeTimeRef.current > 85) {
+          lastStrokeTimeRef.current = now;
+          const targetH = strokeTargetHeightRef.current ?? pt.y;
+          propsRef.current.onBrushStroke(pt.x, pt.z, targetH);
+        }
+      }
+
+      if (dragStartRef.current && (mode === 'select_rect' || mode === 'select_circle')) {
+        const [sx, sz] = dragStartRef.current;
+        if (mode === 'select_rect') {
+          propsRef.current.onSelectionChange({
+            type: 'rect',
+            min_x: Math.round(Math.min(sx, pt.x)),
+            min_z: Math.round(Math.min(sz, pt.z)),
+            max_x: Math.round(Math.max(sx, pt.x)),
+            max_z: Math.round(Math.max(sz, pt.z)),
+          });
+        } else {
+          const rad = Math.max(10, Math.round(Math.hypot(pt.x - sx, pt.z - sz)));
+          propsRef.current.onSelectionChange({
+            type: 'circle',
+            cx: Math.round(sx),
+            cz: Math.round(sz),
+            radius: rad,
+          });
+        }
+      }
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      const mode = propsRef.current.editorMode;
+      if (mode === 'navigate') return;
+
+      const pt = hitTerrain(ev);
+      if (!pt) return;
+
+      if (mode === 'brush') {
+        isPaintingRef.current = true;
+        strokeTargetHeightRef.current = pt.y;
+        lastStrokeTimeRef.current = performance.now();
+        propsRef.current.onBrushStroke(pt.x, pt.z, pt.y);
+      } else if (mode === 'select_rect' || mode === 'select_circle') {
+        dragStartRef.current = [pt.x, pt.z];
+      } else if (mode === 'select_polygon') {
+        const cur = propsRef.current.selection;
+        const pts: [number, number][] =
+          cur && cur.type === 'polygon' ? [...cur.points] : [];
+        pts.push([Math.round(pt.x), Math.round(pt.z)]);
+        propsRef.current.onSelectionChange({ type: 'polygon', points: pts });
+      }
+    };
+
+    const onPointerUp = () => {
+      isPaintingRef.current = false;
+      dragStartRef.current = null;
+      strokeTargetHeightRef.current = null;
+    };
+
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointerup', onPointerUp);
+
+    // WASD flying navigation
+    const keysDown = new Set<string>();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        document.activeElement?.tagName === 'INPUT' ||
+        document.activeElement?.tagName === 'TEXTAREA' ||
+        document.activeElement?.tagName === 'SELECT'
+      ) {
+        return;
+      }
+      keysDown.add(e.key.toLowerCase());
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysDown.delete(e.key.toLowerCase());
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+
+    const onResize = () => {
+      if (!container) return;
+      camera.aspect = container.clientWidth / Math.max(1, container.clientHeight);
+      camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    };
+    window.addEventListener('resize', onResize);
+
+    let animId = 0;
+    const forward = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    const animate = () => {
+      animId = requestAnimationFrame(animate);
+
+      if (keysDown.size > 0) {
+        camera.getWorldDirection(forward);
+        forward.y = 0;
+        forward.normalize();
+        right.crossVectors(forward, camera.up).normalize();
+        const speed = keysDown.has('shift') ? 8.0 : 3.0;
+        const move = new THREE.Vector3();
+        if (keysDown.has('w')) move.addScaledVector(forward, speed);
+        if (keysDown.has('s')) move.addScaledVector(forward, -speed);
+        if (keysDown.has('d')) move.addScaledVector(right, speed);
+        if (keysDown.has('a')) move.addScaledVector(right, -speed);
+        if (keysDown.has('e')) move.y += speed * 0.8;
+        if (keysDown.has('q')) move.y -= speed * 0.8;
+        camera.position.add(move);
+        controls.target.add(move);
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    return () => {
+      cancelAnimationFrame(animId);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('resize', onResize);
+      controls.dispose();
+      renderer.dispose();
+      container.removeChild(renderer.domElement);
+    };
+  }, []);
+
+  // Update OrbitControls buttons based on editorMode
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    if (editorMode === 'navigate') {
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+    } else {
+      controls.mouseButtons = {
+        LEFT: -1 as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    }
+  }, [editorMode]);
+
+  // Center camera when grid origin shifts dramatically (teleport from 50k overview)
+  const prevOriginRef = useRef<{ x: number; z: number } | null>(null);
+  useEffect(() => {
+    if (!grid || !controlsRef.current || !cameraRef.current) return;
+    const cx = grid.origin_x + ((grid.width - 1) * grid.step) / 2;
+    const cz = grid.origin_z + ((grid.depth - 1) * grid.step) / 2;
+    const prev = prevOriginRef.current;
+    if (!prev || Math.hypot(cx - prev.x, cz - prev.z) > 150) {
+      const span = grid.width * grid.step;
+      const midH = grid.heights[Math.floor(grid.heights.length / 2)] ?? grid.sea_level;
+      controlsRef.current.target.set(cx, midH, cz);
+      cameraRef.current.position.set(cx, midH + span * 0.48, cz + span * 0.58);
+      controlsRef.current.update();
+      prevOriginRef.current = { x: cx, z: cz };
+    }
+  }, [grid]);
+
+  // Rebuild terrain mesh, water mesh, and 3D vegetation instances whenever grid or viewLayer changes
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene || !grid) return;
+
+    if (terrainMeshRef.current) {
+      terrainMeshRef.current.geometry.dispose();
+      (terrainMeshRef.current.material as THREE.Material).dispose();
+      scene.remove(terrainMeshRef.current);
+    }
+    if (waterMeshRef.current) {
+      waterMeshRef.current.geometry.dispose();
+      (waterMeshRef.current.material as THREE.Material).dispose();
+      scene.remove(waterMeshRef.current);
+    }
+    if (treeTrunkRef.current) {
+      treeTrunkRef.current.geometry.dispose();
+      (treeTrunkRef.current.material as THREE.Material).dispose();
+      scene.remove(treeTrunkRef.current);
+      treeTrunkRef.current = null;
+    }
+    if (treeCrownRef.current) {
+      treeCrownRef.current.geometry.dispose();
+      (treeCrownRef.current.material as THREE.Material).dispose();
+      scene.remove(treeCrownRef.current);
+      treeCrownRef.current = null;
+    }
+
+    const { width, depth, step, origin_x, origin_z, heights, temperatures, moistures, vegetation, biomes } = grid;
+    const count = width * depth;
+    const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+
+    for (let gz = 0; gz < depth; gz++) {
+      const wz = origin_z + gz * step;
+      for (let gx = 0; gx < width; gx++) {
+        const wx = origin_x + gx * step;
+        const idx = gz * width + gx;
+        const h = heights[idx];
+        positions[idx * 3] = wx;
+        positions[idx * 3 + 1] = h;
+        positions[idx * 3 + 2] = wz;
+
+        let rgb: [number, number, number] = [0.5, 0.5, 0.5];
+        if (viewLayer === 'biome') {
+          const b = BIOMES[biomes[idx]] ?? BIOMES[5];
+          rgb = [b.rgb[0] / 255, b.rgb[1] / 255, b.rgb[2] / 255];
+          // Subtle rocky slope shading on steep cliffs
+          const hx0 = gx > 0 ? heights[idx - 1] : h;
+          const hx1 = gx + 1 < width ? heights[idx + 1] : h;
+          const hz0 = gz > 0 ? heights[idx - width] : h;
+          const hz1 = gz + 1 < depth ? heights[idx + width] : h;
+          const slope = Math.hypot((hx1 - hx0) / (2 * step), (hz1 - hz0) / (2 * step));
+          if (slope > 1.0 && h > grid.sea_level + 2) {
+            const rockBlend = Math.min(0.85, (slope - 1.0) * 0.7);
+            rgb = [
+              rgb[0] * (1 - rockBlend) + 0.44 * rockBlend,
+              rgb[1] * (1 - rockBlend) + 0.46 * rockBlend,
+              rgb[2] * (1 - rockBlend) + 0.49 * rockBlend,
+            ];
+          }
+        } else if (viewLayer === 'elevation') {
+          rgb = colorForElevation(h, grid.min_y, grid.max_y, grid.sea_level);
+        } else if (viewLayer === 'temperature') {
+          rgb = colorForTemp(temperatures[idx]);
+        } else if (viewLayer === 'moisture') {
+          const m = moistures[idx];
+          rgb = [0.85 - m * 0.75, 0.72 - m * 0.15, 0.25 + m * 0.72];
+        } else if (viewLayer === 'vegetation') {
+          const v = vegetation[idx] / 255;
+          rgb = [0.18 + (1 - v) * 0.35, 0.2 + v * 0.72, 0.14];
+        } else if (viewLayer === 'slope') {
+          const hx0 = gx > 0 ? heights[idx - 1] : h;
+          const hx1 = gx + 1 < width ? heights[idx + 1] : h;
+          const hz0 = gz > 0 ? heights[idx - width] : h;
+          const hz1 = gz + 1 < depth ? heights[idx + width] : h;
+          const slope = Math.min(1, Math.hypot((hx1 - hx0) / (2 * step), (hz1 - hz0) / (2 * step)) / 2.0);
+          rgb = [0.15 + slope * 0.85, 0.75 - slope * 0.6, 0.25];
+        }
+
+        colors[idx * 3] = rgb[0];
+        colors[idx * 3 + 1] = rgb[1];
+        colors[idx * 3 + 2] = rgb[2];
+      }
+    }
+
+    const indices = new Uint32Array((width - 1) * (depth - 1) * 6);
+    let ptr = 0;
+    for (let gz = 0; gz < depth - 1; gz++) {
+      for (let gx = 0; gx < width - 1; gx++) {
+        const a = gz * width + gx;
+        const b = a + 1;
+        const c = a + width;
+        const d = c + 1;
+        indices[ptr++] = a;
+        indices[ptr++] = c;
+        indices[ptr++] = b;
+        indices[ptr++] = b;
+        indices[ptr++] = c;
+        indices[ptr++] = d;
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.04,
+      flatShading: step <= 2,
+    });
+
+    const terrainMesh = new THREE.Mesh(geo, mat);
+    scene.add(terrainMesh);
+    terrainMeshRef.current = terrainMesh;
+
+    // Water plane
+    const spanX = (width - 1) * step;
+    const spanZ = (depth - 1) * step;
+    const waterGeo = new THREE.PlaneGeometry(spanX, spanZ, 1, 1);
+    waterGeo.rotateX(-Math.PI / 2);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: '#1d70b8',
+      transparent: true,
+      opacity: 0.66,
+      roughness: 0.18,
+      metalness: 0.25,
+    });
+    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+    waterMesh.position.set(origin_x + spanX / 2, grid.sea_level, origin_z + spanZ / 2);
+    scene.add(waterMesh);
+    waterMeshRef.current = waterMesh;
+
+    // 3D Trees Instanced Preview
+    if (showVegetation && step <= 8) {
+      const treePlacements: { x: number; y: number; z: number; scale: number; color: THREE.Color }[] = [];
+      const stride = step <= 2 ? 4 : 2;
+      for (let gz = 2; gz < depth - 2; gz += stride) {
+        for (let gx = 2; gx < width - 2; gx += stride) {
+          const idx = gz * width + gx;
+          const h = heights[idx];
+          const veg = vegetation[idx];
+          if (h <= grid.sea_level + 1.5 || veg < 38) continue;
+
+          const wx = origin_x + gx * step;
+          const wz = origin_z + gz * step;
+          // Deterministic hash
+          const hash = Math.abs(Math.sin(wx * 12.9898 + wz * 78.233) * 43758.5453) % 1;
+          if (hash > (veg / 255) * 0.26) continue;
+
+          const bId = biomes[idx];
+          let c = new THREE.Color('#2f7a32');
+          if (bId === 11) c = new THREE.Color('#f49cc4'); // Cherry
+          else if (bId === 9) c = new THREE.Color('#6db356'); // Birch
+          else if (bId === 12 || bId === 13 || bId === 14) c = new THREE.Color('#1f4e3d'); // Taiga
+          else if (bId === 10) c = new THREE.Color('#214521'); // Dark forest
+          else if (bId === 18 || bId === 19) c = new THREE.Color('#279628'); // Jungle
+          else if (bId === 16) c = new THREE.Color('#7b8a34'); // Savanna
+
+          treePlacements.push({
+            x: wx,
+            y: h,
+            z: wz,
+            scale: 0.75 + hash * 1.1,
+            color: c,
+          });
+          if (treePlacements.length >= 2500) break;
+        }
+        if (treePlacements.length >= 2500) break;
+      }
+
+      if (treePlacements.length > 0) {
+        const trunkGeo = new THREE.CylinderGeometry(0.45, 0.6, 4.0, 5);
+        const trunkMat = new THREE.MeshStandardMaterial({ color: '#5c4028', roughness: 0.95 });
+        const crownGeo = new THREE.ConeGeometry(2.4, 5.8, 6);
+        const crownMat = new THREE.MeshStandardMaterial({ roughness: 0.85 });
+
+        const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treePlacements.length);
+        const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treePlacements.length);
+
+        const dummy = new THREE.Object3D();
+        treePlacements.forEach((t, i) => {
+          dummy.position.set(t.x, t.y + 2.0 * t.scale, t.z);
+          dummy.scale.set(t.scale, t.scale, t.scale);
+          dummy.updateMatrix();
+          trunks.setMatrixAt(i, dummy.matrix);
+
+          dummy.position.set(t.x, t.y + 5.8 * t.scale, t.z);
+          dummy.updateMatrix();
+          crowns.setMatrixAt(i, dummy.matrix);
+          crowns.setColorAt(i, t.color);
+        });
+        trunks.instanceMatrix.needsUpdate = true;
+        crowns.instanceMatrix.needsUpdate = true;
+        if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+
+        scene.add(trunks);
+        scene.add(crowns);
+        treeTrunkRef.current = trunks;
+        treeCrownRef.current = crowns;
+      }
+    }
+  }, [grid, viewLayer, showVegetation]);
+
+  // Rebuild Selection Gizmo + Height Ceiling Preview
+  useEffect(() => {
+    const group = selectionGroupRef.current;
+    if (!group) return;
+    while (group.children.length > 0) {
+      const child = group.children[0] as THREE.Object3D & { geometry?: THREE.BufferGeometry; material?: THREE.Material };
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) child.material.dispose();
+      group.remove(child);
+    }
+    if (!selection || !grid) return;
+
+    const lineMat = new THREE.LineBasicMaterial({ color: '#22d3ee' });
+    const ceilingMat = new THREE.MeshBasicMaterial({
+      color: '#f59e0b',
+      transparent: true,
+      opacity: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
+    const sampleY = (x: number, z: number) => sampleHeightAt(x, z) + 2.0;
+
+    if (selection.type === 'rect') {
+      const { min_x, min_z, max_x, max_z } = selection;
+      const pts: THREE.Vector3[] = [];
+      const steps = 24;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = min_x + (max_x - min_x) * t;
+        pts.push(new THREE.Vector3(x, sampleY(x, min_z), min_z));
+      }
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const z = min_z + (max_z - min_z) * t;
+        pts.push(new THREE.Vector3(max_x, sampleY(max_x, z), z));
+      }
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = max_x - (max_x - min_x) * t;
+        pts.push(new THREE.Vector3(x, sampleY(x, max_z), max_z));
+      }
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const z = max_z - (max_z - min_z) * t;
+        pts.push(new THREE.Vector3(min_x, sampleY(min_x, z), z));
+      }
+      group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+
+      if (maxHeightPreview !== null) {
+        const w = Math.max(1, max_x - min_x);
+        const d = Math.max(1, max_z - min_z);
+        const pGeo = new THREE.PlaneGeometry(w, d);
+        pGeo.rotateX(-Math.PI / 2);
+        const pMesh = new THREE.Mesh(pGeo, ceilingMat);
+        pMesh.position.set((min_x + max_x) / 2, maxHeightPreview, (min_z + max_z) / 2);
+        group.add(pMesh);
+      }
+    } else if (selection.type === 'circle') {
+      const { cx, cz, radius } = selection;
+      const pts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 64; i++) {
+        const a = (i / 64) * Math.PI * 2;
+        const x = cx + Math.cos(a) * radius;
+        const z = cz + Math.sin(a) * radius;
+        pts.push(new THREE.Vector3(x, sampleY(x, z), z));
+      }
+      group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+
+      if (maxHeightPreview !== null) {
+        const cGeo = new THREE.CircleGeometry(radius, 48);
+        cGeo.rotateX(-Math.PI / 2);
+        const cMesh = new THREE.Mesh(cGeo, ceilingMat);
+        cMesh.position.set(cx, maxHeightPreview, cz);
+        group.add(cMesh);
+      }
+    } else if (selection.type === 'polygon' && selection.points.length >= 2) {
+      const pts: THREE.Vector3[] = selection.points.map(
+        ([x, z]) => new THREE.Vector3(x, sampleY(x, z), z)
+      );
+      if (pts.length >= 3) pts.push(pts[0].clone());
+      group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+    }
+  }, [selection, grid, maxHeightPreview]);
+
+  return (
+    <div className="relative w-full h-full">
+      <div ref={containerRef} className="w-full h-full cursor-crosshair" />
+      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2 text-xs">
+        <span className="rounded bg-slate-900/85 border border-slate-700/80 px-2.5 py-1 text-slate-200 backdrop-blur">
+          Controles: <b>WASD</b> Voar • <b>Dir.</b> Orbitar • <b>Scroll</b> Zoom
+        </span>
+        {hoverInfo && (
+          <span className="rounded bg-slate-900/85 border border-cyan-500/40 px-2.5 py-1 font-mono text-cyan-300 backdrop-blur">
+            X: {hoverInfo.x} &nbsp; Y: {hoverInfo.y} &nbsp; Z: {hoverInfo.z}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};

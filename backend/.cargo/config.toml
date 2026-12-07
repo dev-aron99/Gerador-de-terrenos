@@ -1,0 +1,8 @@
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld.exe"
+rustflags = [
+  "-C", "linker-flavor=ld.lld",
+  "-L", "C:\\Program Files\\Rust stable LLVM 1.100\\lib\\rustlib\\x86_64-pc-windows-gnullvm\\lib\\self-contained",
+  "-L", "C:\\Program Files\\Rust stable LLVM 1.100\\lib\\rustlib\\x86_64-pc-windows-gnullvm\\lib",
+  "-L", "C:\\Program Files\\Rust stable GNU 1.100\\lib\\rustlib\\x86_64-pc-windows-gnu\\lib\\self-contained"
+]

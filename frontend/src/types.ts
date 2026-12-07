@@ -1,0 +1,205 @@
+export interface MacroClimateConfig {
+  continent_scale: number;
+  mountain_scale: number;
+  temperature_scale: number;
+  moisture_scale: number;
+  base_amplitude: number;
+  temperature_bias: number;
+  moisture_bias: number;
+}
+
+export interface WorldConfig {
+  id: string;
+  name: string;
+  seed: number;
+  size_blocks: number;
+  min_y: number;
+  max_y: number;
+  sea_level: number;
+  macro_climate: MacroClimateConfig;
+  edited_tiles_count: number;
+}
+
+export interface ViewportGridResponse {
+  origin_x: number;
+  origin_z: number;
+  step: number;
+  width: number;
+  depth: number;
+  min_y: number;
+  max_y: number;
+  sea_level: number;
+  heights: number[];
+  temperatures: number[];
+  moistures: number[];
+  vegetation: number[];
+  biomes: number[];
+  materials: number[];
+  water_levels: number[];
+}
+
+export interface OverviewResponse {
+  size_blocks: number;
+  grid_size: number;
+  blocks_per_cell: number;
+  sea_level: number;
+  heights: number[];
+  temperatures: number[];
+  moistures: number[];
+  biomes: number[];
+  vegetation: number[];
+  edited_tiles: [number, number][];
+}
+
+export type SelectionShape =
+  | { type: 'rect'; min_x: number; min_z: number; max_x: number; max_z: number }
+  | { type: 'circle'; cx: number; cz: number; radius: number }
+  | { type: 'polygon'; points: [number, number][] };
+
+export interface SelectionMaskSpec {
+  shape: SelectionShape;
+  filter_min_height?: number | null;
+  filter_max_height?: number | null;
+  filter_max_slope?: number | null;
+}
+
+export type NoiseType = 'perlin' | 'simplex' | 'ridged' | 'billow' | 'voronoi';
+export type BlendMode = 'add' | 'replace' | 'max' | 'min' | 'multiply';
+export type HeightClampMode = 'hard' | 'soft_knee' | 'fit_below_max';
+
+export interface NoiseOpSpec {
+  noise_type: NoiseType;
+  seed: number;
+  scale: number;
+  octaves: number;
+  lacunarity: number;
+  persistence: number;
+  amplitude: number;
+  offset: number;
+  domain_warp: number;
+  blend_mode: BlendMode;
+}
+
+export interface ClimateOverrideSpec {
+  temperature?: number | null;
+  moisture?: number | null;
+  vegetation_density?: number | null;
+  biome?: string | null;
+  material?: string | null;
+  auto_reclassify_biome: boolean;
+}
+
+export interface AreaOperationRequest {
+  selection: SelectionMaskSpec;
+  max_solid_height?: number | null;
+  min_solid_height?: number | null;
+  clamp_mode?: HeightClampMode;
+  base_flatten_height?: number | null;
+  base_flatten_strength?: number | null;
+  noise?: NoiseOpSpec | null;
+  edge_smooth_radius: number;
+  edge_smooth_iterations: number;
+  climate?: ClimateOverrideSpec | null;
+}
+
+export type BrushTool =
+  | 'raise'
+  | 'lower'
+  | 'flatten'
+  | 'smooth'
+  | 'noise'
+  | 'erode'
+  | 'paint_temp'
+  | 'paint_moisture'
+  | 'paint_vegetation'
+  | 'paint_biome'
+  | 'paint_material'
+  | 'water';
+
+export type FalloffCurve = 'smooth' | 'linear' | 'plateau' | 'sharp';
+
+export interface BrushStrokeRequest {
+  tool: BrushTool;
+  x: number;
+  z: number;
+  radius: number;
+  strength: number;
+  falloff: FalloffCurve;
+  target_height?: number | null;
+  max_height_limit?: number | null;
+  min_height_limit?: number | null;
+  value?: number | null;
+  biome?: string | null;
+  material?: string | null;
+  noise?: NoiseOpSpec | null;
+}
+
+export interface ExportJobStatus {
+  job_id: string;
+  status: 'running' | 'completed' | 'failed';
+  progress: number;
+  total_regions: number;
+  completed_regions: number;
+  download_url?: string | null;
+  error?: string | null;
+  file_size_bytes?: number | null;
+}
+
+export type ViewLayer = 'biome' | 'elevation' | 'temperature' | 'moisture' | 'vegetation' | 'slope';
+export type EditorMode = 'navigate' | 'brush' | 'select_rect' | 'select_circle' | 'select_polygon';
+
+export interface BiomeMeta {
+  id: number;
+  key: string;
+  label: string;
+  rgb: [number, number, number];
+}
+
+export const BIOMES: BiomeMeta[] = [
+  { id: 0, key: 'ocean', label: 'Oceano', rgb: [29, 78, 158] },
+  { id: 1, key: 'deep_ocean', label: 'Oceano Profundo', rgb: [17, 47, 108] },
+  { id: 2, key: 'frozen_ocean', label: 'Oceano Congelado', rgb: [112, 148, 200] },
+  { id: 3, key: 'beach', label: 'Praia', rgb: [235, 217, 146] },
+  { id: 4, key: 'snowy_beach', label: 'Praia Nevada', rgb: [228, 232, 235] },
+  { id: 5, key: 'plains', label: 'Planície', rgb: [118, 179, 75] },
+  { id: 6, key: 'sunflower_plains', label: 'Planície Girassóis', rgb: [149, 194, 72] },
+  { id: 7, key: 'meadow', label: 'Prado Alpino', rgb: [98, 173, 106] },
+  { id: 8, key: 'forest', label: 'Floresta', rgb: [64, 134, 58] },
+  { id: 9, key: 'birch_forest', label: 'Floresta Bétula', rgb: [108, 159, 86] },
+  { id: 10, key: 'dark_forest', label: 'Floresta Negra', rgb: [45, 92, 42] },
+  { id: 11, key: 'cherry_grove', label: 'Cerejeiras', rgb: [226, 144, 178] },
+  { id: 12, key: 'taiga', label: 'Taiga', rgb: [49, 103, 81] },
+  { id: 13, key: 'snowy_taiga', label: 'Taiga Nevada', rgb: [168, 198, 189] },
+  { id: 14, key: 'old_growth_pine_taiga', label: 'Taiga Ancestral', rgb: [68, 96, 62] },
+  { id: 15, key: 'desert', label: 'Deserto', rgb: [226, 194, 118] },
+  { id: 16, key: 'savanna', label: 'Savana', rgb: [169, 165, 81] },
+  { id: 17, key: 'badlands', label: 'Badlands / Mesa', rgb: [198, 104, 59] },
+  { id: 18, key: 'jungle', label: 'Selva Tropical', rgb: [47, 160, 48] },
+  { id: 19, key: 'bamboo_jungle', label: 'Selva de Bambu', rgb: [84, 184, 58] },
+  { id: 20, key: 'swamp', label: 'Pântano', rgb: [74, 107, 68] },
+  { id: 21, key: 'mangrove_swamp', label: 'Manguezal', rgb: [62, 118, 82] },
+  { id: 22, key: 'stony_peaks', label: 'Picos Rochosos', rgb: [136, 141, 148] },
+  { id: 23, key: 'jagged_peaks', label: 'Picos Escarpados', rgb: [186, 195, 204] },
+  { id: 24, key: 'frozen_peaks', label: 'Picos Congelados', rgb: [236, 244, 250] },
+  { id: 25, key: 'snowy_slopes', label: 'Encostas Nevadas', rgb: [222, 232, 240] },
+  { id: 26, key: 'river', label: 'Rio', rgb: [46, 115, 198] },
+  { id: 27, key: 'frozen_river', label: 'Rio Congelado', rgb: [146, 189, 232] },
+];
+
+export const MATERIALS = [
+  { key: 'grass_block', label: 'Grama' },
+  { key: 'dirt', label: 'Terra' },
+  { key: 'coarse_dirt', label: 'Terra Grossa' },
+  { key: 'podzol', label: 'Podzol' },
+  { key: 'stone', label: 'Pedra' },
+  { key: 'deepslate', label: 'Ardósia (Deepslate)' },
+  { key: 'granite', label: 'Granito' },
+  { key: 'andesite', label: 'Andesito' },
+  { key: 'sand', label: 'Areia' },
+  { key: 'red_sand', label: 'Areia Vermelha' },
+  { key: 'gravel', label: 'Cascalho' },
+  { key: 'snow_block', label: 'Neve' },
+  { key: 'terracotta', label: 'Terracota' },
+  { key: 'moss_block', label: 'Musgo' },
+  { key: 'mud', label: 'Lama' },
+];
