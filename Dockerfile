@@ -7,13 +7,13 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Build Rust Terrain & Anvil Engine
-FROM rust:1.85-slim AS backend-builder
+FROM rust:slim-bookworm AS backend-builder
 WORKDIR /app/backend
 COPY backend/Cargo.toml ./
 # Cache dependencies cleanly
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 COPY backend/src ./src
-RUN touch src/main.rs && cargo build --release
+RUN rm -rf target/release/terraforge-backend target/release/deps/terraforge_backend* && cargo build --release
 
 # Stage 3: Minimal VPS Production Image
 FROM debian:bookworm-slim
