@@ -10,10 +10,8 @@ RUN npm run build
 FROM rust:slim-bookworm AS backend-builder
 WORKDIR /app/backend
 COPY backend/Cargo.toml ./
-# Cache dependencies cleanly
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 COPY backend/src ./src
-RUN rm -rf target/release/terraforge-backend target/release/deps/terraforge_backend* && cargo build --release
+RUN cargo build --release
 
 # Stage 3: Minimal VPS Production Image
 FROM debian:bookworm-slim

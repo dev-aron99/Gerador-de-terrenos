@@ -30,6 +30,13 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8080);
+    let static_dir_env = std::env::var("STATIC_DIR").unwrap_or_else(|_| "<none>".to_string());
+    println!(
+        "TerraForge MC starting on 0.0.0.0:{} (DATA_DIR={}, STATIC_DIR={})",
+        port,
+        data_dir.display(),
+        static_dir_env
+    );
 
     let world_manager = Arc::new(WorldManager::new(data_dir)?);
     let default_world = world_manager.ensure_default_world()?;
