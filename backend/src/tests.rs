@@ -1,9 +1,15 @@
 use crate::mca::build_region_mca;
-use crate::terrain::{TileData, WorldManager, apply_area_operation, query_viewport_grid};
-use crate::types::{
-    AreaOperationRequest, BlendMode, CreateWorldRequest, HeightClampMode, NoiseOpSpec, NoiseType,
-    SelectionMaskSpec, SelectionShape, ViewportQuery,
+use crate::noise::sample_macro_column;
+use crate::terrain::{
+    TileData, WorldManager, apply_area_operation, encode_viewport_bin_gz, query_viewport_grid,
 };
+use crate::types::{
+    AreaOperationRequest, BlendMode, ContinentClimate, ContinentRule, ContinentalRulesConfig,
+    CreateWorldRequest, HeightClampMode, NoiseOpSpec, NoiseType, SelectionMaskSpec,
+    SelectionShape, ViewportQuery,
+};
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::path::PathBuf;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -26,6 +32,7 @@ fn test_50k_sparse_tiles_and_area_op_height_clamp_and_edge_smooth() {
             max_y: Some(384),
             sea_level: Some(62),
             macro_climate: None,
+            continental_rules: None,
         })
         .unwrap();
 
@@ -110,6 +117,7 @@ fn test_anvil_mca_generation_valid_header() {
             max_y: Some(320),
             sea_level: Some(62),
             macro_climate: None,
+            continental_rules: None,
         })
         .unwrap();
 
@@ -122,5 +130,115 @@ fn test_anvil_mca_generation_valid_header() {
     let loc0 = u32::from_be_bytes(mca[0..4].try_into().unwrap());
     assert_eq!(loc0 >> 8, 2);
     assert!((loc0 & 0xFF) >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_custom_8_continents_and_binary_viewport() {
+    let dir = temp_dir("continents8");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+
+    let mut continents = Vec::new();
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::TAU / 8.0;
+        let dist = 14_000.0;
+        continents.push(ContinentRule {
+            id: format!("c{}", i + 1),
+            name: format!("Continente {}", i + 1),
+            center_x: angle.cos() * dist,
+            center_z: angle.sin() * dist,
+            size_blocks: 6_500.0 + (i as f32) * 400.0,
+            aspect_ratio: 1.0,
+            rotation_deg: (i as f32) * 20.0,
+            coastline_roughness: 0.35,
+            max_elevation: 180.0,
+            climate: if i == 0 {
+                ContinentClimate::Frozen
+            } else if i == 1 {
+                ContinentClimate::Desert
+            } else {
+                ContinentClimate::Temperate
+            },
+        });
+    }
+
+    let rules = ContinentalRulesConfig {
+        enabled: true,
+        ocean_margin: 1800.0,
+        continents: continents.clone(),
+    };
+
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "8Continentes".to_string(),
+            seed: Some(2026),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: Some(rules.clone()),
+        })
+        .unwrap();
+
+    // Every continent center must be solid land above sea_level
+    for c in &continents {
+        let col = sample_macro_column(
+            c.center_x.round() as i32,
+            c.center_z.round() as i32,
+            cfg.seed,
+            cfg.sea_level,
+            cfg.min_y,
+            cfg.max_y,
+            &cfg.macro_climate,
+            &cfg.continental_rules,
+        );
+        assert!(
+            col.height > cfg.sea_level as f32,
+            "Continent {} center height {} should be above sea {}",
+            c.name,
+            col.height,
+            cfg.sea_level
+        );
+    }
+
+    // Center (0, 0) is open ocean between the ring of 8 continents
+    let ocean_col = sample_macro_column(
+        0,
+        0,
+        cfg.seed,
+        cfg.sea_level,
+        cfg.min_y,
+        cfg.max_y,
+        &cfg.macro_climate,
+        &cfg.continental_rules,
+    );
+    assert!(
+        ocean_col.height < cfg.sea_level as f32,
+        "Open ocean at (0,0) had height {} >= sea {}",
+        ocean_col.height,
+        cfg.sea_level
+    );
+
+    // Binary viewport encoding produces valid gzipped payload of exact expected uncompressed size
+    let world_arc = mgr.get_world(&cfg.id).unwrap();
+    let mut world = world_arc.lock().unwrap();
+    let vp = query_viewport_grid(
+        &mut world,
+        &ViewportQuery {
+            center_x: 14_000,
+            center_z: 0,
+            radius: 128,
+            step: 2,
+        },
+    )
+    .unwrap();
+    let gz = encode_viewport_bin_gz(&vp).unwrap();
+    let mut dec = GzDecoder::new(&gz[..]);
+    let mut raw = Vec::new();
+    dec.read_to_end(&mut raw).unwrap();
+    let expected = 32 + vp.width * vp.depth * 7;
+    assert_eq!(raw.len(), expected);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { BIOMES, OverviewResponse, ViewLayer } from '../types';
+import { BIOMES, ContinentRule, OverviewResponse, ViewLayer } from '../types';
 
 interface WorldMinimapProps {
   overview: OverviewResponse | null;
@@ -7,6 +7,11 @@ interface WorldMinimapProps {
   cameraCenterX: number;
   cameraCenterZ: number;
   viewportRadius: number;
+  continents?: ContinentRule[];
+  continentsEnabled?: boolean;
+  selectedContinentId?: string | null;
+  pickingContinentId?: string | null;
+  onPlaceContinent?: (id: string, wx: number, wz: number) => void;
   onTeleport: (wx: number, wz: number) => void;
 }
 
@@ -16,6 +21,11 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
   cameraCenterX,
   cameraCenterZ,
   viewportRadius,
+  continents,
+  continentsEnabled,
+  selectedContinentId,
+  pickingContinentId,
+  onPlaceContinent,
   onTeleport,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -80,7 +90,6 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
 
     ctx.putImageData(img, 0, 0);
 
-    // Highlight edited 512x512 tiles on the 50k x 50k map
     const half = overview.size_blocks / 2;
     const tileScreen = (512 / overview.size_blocks) * n;
     ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
@@ -91,6 +100,32 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
       ctx.strokeRect(px, pz, Math.max(2, tileScreen), Math.max(2, tileScreen));
     }
 
+    // Continental Guides Overlay
+    if (continentsEnabled && continents && continents.length > 0) {
+      continents.forEach((c, idx) => {
+        const px = ((c.center_x + half) / overview.size_blocks) * n;
+        const pz = ((c.center_z + half) / overview.size_blocks) * n;
+        const pr = Math.max(4, ((c.size_blocks * 0.5) / overview.size_blocks) * n);
+        const isHighlighted = c.id === pickingContinentId || c.id === selectedContinentId;
+
+        ctx.beginPath();
+        ctx.arc(px, pz, pr, 0, Math.PI * 2);
+        ctx.strokeStyle = isHighlighted ? 'rgba(251, 191, 36, 0.95)' : 'rgba(255, 255, 255, 0.55)';
+        ctx.lineWidth = isHighlighted ? 2 : 1;
+        ctx.stroke();
+
+        ctx.fillStyle = isHighlighted ? '#f59e0b' : 'rgba(15, 23, 42, 0.85)';
+        ctx.beginPath();
+        ctx.arc(px, pz, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = isHighlighted ? '#020617' : '#e2e8f0';
+        ctx.font = 'bold 9px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), px, pz + 0.5);
+      });
+    }
+
     // Current 3D Viewport Box
     const vx = ((cameraCenterX - viewportRadius + half) / overview.size_blocks) * n;
     const vz = ((cameraCenterZ - viewportRadius + half) / overview.size_blocks) * n;
@@ -98,7 +133,17 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
     ctx.strokeStyle = '#22d3ee';
     ctx.lineWidth = 2;
     ctx.strokeRect(vx, vz, Math.max(4, vw), Math.max(4, vw));
-  }, [overview, viewLayer, cameraCenterX, cameraCenterZ, viewportRadius]);
+  }, [
+    overview,
+    viewLayer,
+    cameraCenterX,
+    cameraCenterZ,
+    viewportRadius,
+    continents,
+    continentsEnabled,
+    selectedContinentId,
+    pickingContinentId,
+  ]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!overview || !canvasRef.current) return;
@@ -107,7 +152,12 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
     const nz = (e.clientY - rect.top) / rect.height;
     const wx = Math.round((nx - 0.5) * overview.size_blocks);
     const wz = Math.round((nz - 0.5) * overview.size_blocks);
-    onTeleport(wx, wz);
+
+    if (pickingContinentId && onPlaceContinent) {
+      onPlaceContinent(pickingContinentId, wx, wz);
+    } else {
+      onTeleport(wx, wz);
+    }
   };
 
   return (
@@ -116,7 +166,9 @@ export const WorldMinimap: React.FC<WorldMinimapProps> = ({
         <span className="font-semibold text-slate-200">
           Mapa Global {overview ? `${(overview.size_blocks / 1000).toFixed(0)}k × ${(overview.size_blocks / 1000).toFixed(0)}k` : ''}
         </span>
-        <span className="text-[11px] text-cyan-400">Clique para teleportar</span>
+        <span className={`text-[11px] ${pickingContinentId ? 'text-amber-300 font-semibold' : 'text-cyan-400'}`}>
+          {pickingContinentId ? 'Clique p/ mover continente' : 'Clique para teleportar'}
+        </span>
       </div>
       <div className="relative aspect-square w-full overflow-hidden rounded border border-slate-700 bg-slate-950">
         <canvas

@@ -78,8 +78,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const terrainMeshRef = useRef<THREE.Mesh | null>(null);
   const waterMeshRef = useRef<THREE.Mesh | null>(null);
+  const meshDimsRef = useRef<{ width: number; depth: number; step: number } | null>(null);
   const treeTrunkRef = useRef<THREE.InstancedMesh | null>(null);
   const treeCrownRef = useRef<THREE.InstancedMesh | null>(null);
+  const treeTimerRef = useRef<number | null>(null);
+  const lastHoverRef = useRef<{ x: number; y: number; z: number } | null>(null);
   const brushRingRef = useRef<THREE.LineLoop | null>(null);
   const selectionGroupRef = useRef<THREE.Group | null>(null);
 
@@ -205,7 +208,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         return;
       }
 
-      setHoverInfo({ x: Math.round(pt.x), y: Math.round(pt.y), z: Math.round(pt.z) });
+      const rx = Math.round(pt.x);
+      const ry = Math.round(pt.y);
+      const rz = Math.round(pt.z);
+      const prevH = lastHoverRef.current;
+      if (!prevH || prevH.x !== rx || prevH.y !== ry || prevH.z !== rz) {
+        lastHoverRef.current = { x: rx, y: ry, z: rz };
+        setHoverInfo({ x: rx, y: ry, z: rz });
+      }
       const g = gridRef.current;
       if (g && propsRef.current.onCursorMove) {
         const gx = Math.max(0, Math.min(g.width - 1, Math.round((pt.x - g.origin_x) / g.step)));
@@ -402,38 +412,31 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
   }, [grid]);
 
-  // Rebuild terrain mesh, water mesh, and 3D vegetation instances whenever grid or viewLayer changes
+  // Update terrain & water mesh in-place when dimensions match (fast 60fps updates)
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene || !grid) return;
 
-    if (terrainMeshRef.current) {
-      terrainMeshRef.current.geometry.dispose();
-      (terrainMeshRef.current.material as THREE.Material).dispose();
-      scene.remove(terrainMeshRef.current);
-    }
-    if (waterMeshRef.current) {
-      waterMeshRef.current.geometry.dispose();
-      (waterMeshRef.current.material as THREE.Material).dispose();
-      scene.remove(waterMeshRef.current);
-    }
-    if (treeTrunkRef.current) {
-      treeTrunkRef.current.geometry.dispose();
-      (treeTrunkRef.current.material as THREE.Material).dispose();
-      scene.remove(treeTrunkRef.current);
-      treeTrunkRef.current = null;
-    }
-    if (treeCrownRef.current) {
-      treeCrownRef.current.geometry.dispose();
-      (treeCrownRef.current.material as THREE.Material).dispose();
-      scene.remove(treeCrownRef.current);
-      treeCrownRef.current = null;
-    }
-
     const { width, depth, step, origin_x, origin_z, heights, temperatures, moistures, vegetation, biomes } = grid;
     const count = width * depth;
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
+
+    const canReuse =
+      terrainMeshRef.current !== null &&
+      meshDimsRef.current !== null &&
+      meshDimsRef.current.width === width &&
+      meshDimsRef.current.depth === depth;
+
+    let positions: Float32Array;
+    let colors: Float32Array;
+
+    if (canReuse && terrainMeshRef.current) {
+      const geo = terrainMeshRef.current.geometry;
+      positions = (geo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+      colors = (geo.getAttribute('color') as THREE.BufferAttribute).array as Float32Array;
+    } else {
+      positions = new Float32Array(count * 3);
+      colors = new Float32Array(count * 3);
+    }
 
     for (let gz = 0; gz < depth; gz++) {
       const wz = origin_z + gz * step;
@@ -449,7 +452,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         if (viewLayer === 'biome') {
           const b = BIOMES[biomes[idx]] ?? BIOMES[5];
           rgb = [b.rgb[0] / 255, b.rgb[1] / 255, b.rgb[2] / 255];
-          // Subtle rocky slope shading on steep cliffs
           const hx0 = gx > 0 ? heights[idx - 1] : h;
           const hx1 = gx + 1 < width ? heights[idx + 1] : h;
           const hz0 = gz > 0 ? heights[idx - width] : h;
@@ -488,59 +490,115 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
     }
 
-    const indices = new Uint32Array((width - 1) * (depth - 1) * 6);
-    let ptr = 0;
-    for (let gz = 0; gz < depth - 1; gz++) {
-      for (let gx = 0; gx < width - 1; gx++) {
-        const a = gz * width + gx;
-        const b = a + 1;
-        const c = a + width;
-        const d = c + 1;
-        indices[ptr++] = a;
-        indices[ptr++] = c;
-        indices[ptr++] = b;
-        indices[ptr++] = b;
-        indices[ptr++] = c;
-        indices[ptr++] = d;
-      }
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geo.setIndex(new THREE.BufferAttribute(indices, 1));
-    geo.computeVertexNormals();
-
-    const mat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.88,
-      metalness: 0.04,
-      flatShading: step <= 2,
-    });
-
-    const terrainMesh = new THREE.Mesh(geo, mat);
-    scene.add(terrainMesh);
-    terrainMeshRef.current = terrainMesh;
-
-    // Water plane
     const spanX = (width - 1) * step;
     const spanZ = (depth - 1) * step;
-    const waterGeo = new THREE.PlaneGeometry(spanX, spanZ, 1, 1);
-    waterGeo.rotateX(-Math.PI / 2);
-    const waterMat = new THREE.MeshStandardMaterial({
-      color: '#1d70b8',
-      transparent: true,
-      opacity: 0.66,
-      roughness: 0.18,
-      metalness: 0.25,
-    });
-    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
-    waterMesh.position.set(origin_x + spanX / 2, grid.sea_level, origin_z + spanZ / 2);
-    scene.add(waterMesh);
-    waterMeshRef.current = waterMesh;
 
-    // 3D Trees Instanced Preview
-    if (showVegetation && step <= 8) {
+    if (canReuse && terrainMeshRef.current && waterMeshRef.current) {
+      const geo = terrainMeshRef.current.geometry;
+      (geo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      (geo.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+      geo.computeVertexNormals();
+      geo.computeBoundingSphere();
+
+      const mat = terrainMeshRef.current.material as THREE.MeshStandardMaterial;
+      const wantFlat = step <= 2;
+      if (mat.flatShading !== wantFlat) {
+        mat.flatShading = wantFlat;
+        mat.needsUpdate = true;
+      }
+
+      if (meshDimsRef.current?.step !== step) {
+        waterMeshRef.current.geometry.dispose();
+        const wGeo = new THREE.PlaneGeometry(spanX, spanZ, 1, 1);
+        wGeo.rotateX(-Math.PI / 2);
+        waterMeshRef.current.geometry = wGeo;
+      }
+      waterMeshRef.current.position.set(origin_x + spanX / 2, grid.sea_level, origin_z + spanZ / 2);
+      meshDimsRef.current = { width, depth, step };
+    } else {
+      if (terrainMeshRef.current) {
+        terrainMeshRef.current.geometry.dispose();
+        (terrainMeshRef.current.material as THREE.Material).dispose();
+        scene.remove(terrainMeshRef.current);
+      }
+      if (waterMeshRef.current) {
+        waterMeshRef.current.geometry.dispose();
+        (waterMeshRef.current.material as THREE.Material).dispose();
+        scene.remove(waterMeshRef.current);
+      }
+
+      const indices = new Uint32Array((width - 1) * (depth - 1) * 6);
+      let ptr = 0;
+      for (let gz = 0; gz < depth - 1; gz++) {
+        for (let gx = 0; gx < width - 1; gx++) {
+          const a = gz * width + gx;
+          const b = a + 1;
+          const c = a + width;
+          const d = c + 1;
+          indices[ptr++] = a;
+          indices[ptr++] = c;
+          indices[ptr++] = b;
+          indices[ptr++] = b;
+          indices[ptr++] = c;
+          indices[ptr++] = d;
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.setIndex(new THREE.BufferAttribute(indices, 1));
+      geo.computeVertexNormals();
+
+      const mat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.88,
+        metalness: 0.04,
+        flatShading: step <= 2,
+      });
+
+      const terrainMesh = new THREE.Mesh(geo, mat);
+      scene.add(terrainMesh);
+      terrainMeshRef.current = terrainMesh;
+
+      const waterGeo = new THREE.PlaneGeometry(spanX, spanZ, 1, 1);
+      waterGeo.rotateX(-Math.PI / 2);
+      const waterMat = new THREE.MeshStandardMaterial({
+        color: '#1d70b8',
+        transparent: true,
+        opacity: 0.66,
+        roughness: 0.18,
+        metalness: 0.25,
+      });
+      const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+      waterMesh.position.set(origin_x + spanX / 2, grid.sea_level, origin_z + spanZ / 2);
+      scene.add(waterMesh);
+      waterMeshRef.current = waterMesh;
+      meshDimsRef.current = { width, depth, step };
+    }
+
+    // Debounce 3D Trees InstancedMesh rebuild during rapid brush strokes
+    if (treeTimerRef.current !== null) {
+      window.clearTimeout(treeTimerRef.current);
+      treeTimerRef.current = null;
+    }
+
+    const rebuildTrees = () => {
+      if (treeTrunkRef.current) {
+        treeTrunkRef.current.geometry.dispose();
+        (treeTrunkRef.current.material as THREE.Material).dispose();
+        scene.remove(treeTrunkRef.current);
+        treeTrunkRef.current = null;
+      }
+      if (treeCrownRef.current) {
+        treeCrownRef.current.geometry.dispose();
+        (treeCrownRef.current.material as THREE.Material).dispose();
+        scene.remove(treeCrownRef.current);
+        treeCrownRef.current = null;
+      }
+
+      if (!showVegetation || step > 8) return;
+
       const treePlacements: { x: number; y: number; z: number; scale: number; color: THREE.Color }[] = [];
       const stride = step <= 2 ? 4 : 2;
       for (let gz = 2; gz < depth - 2; gz += stride) {
@@ -552,18 +610,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
           const wx = origin_x + gx * step;
           const wz = origin_z + gz * step;
-          // Deterministic hash
           const hash = Math.abs(Math.sin(wx * 12.9898 + wz * 78.233) * 43758.5453) % 1;
           if (hash > (veg / 255) * 0.26) continue;
 
           const bId = biomes[idx];
           let c = new THREE.Color('#2f7a32');
-          if (bId === 11) c = new THREE.Color('#f49cc4'); // Cherry
-          else if (bId === 9) c = new THREE.Color('#6db356'); // Birch
-          else if (bId === 12 || bId === 13 || bId === 14) c = new THREE.Color('#1f4e3d'); // Taiga
-          else if (bId === 10) c = new THREE.Color('#214521'); // Dark forest
-          else if (bId === 18 || bId === 19) c = new THREE.Color('#279628'); // Jungle
-          else if (bId === 16) c = new THREE.Color('#7b8a34'); // Savanna
+          if (bId === 11) c = new THREE.Color('#f49cc4');
+          else if (bId === 9) c = new THREE.Color('#6db356');
+          else if (bId === 12 || bId === 13 || bId === 14) c = new THREE.Color('#1f4e3d');
+          else if (bId === 10) c = new THREE.Color('#214521');
+          else if (bId === 18 || bId === 19) c = new THREE.Color('#279628');
+          else if (bId === 16) c = new THREE.Color('#7b8a34');
 
           treePlacements.push({
             x: wx,
@@ -572,9 +629,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             scale: 0.75 + hash * 1.1,
             color: c,
           });
-          if (treePlacements.length >= 2500) break;
+          if (treePlacements.length >= 2200) break;
         }
-        if (treePlacements.length >= 2500) break;
+        if (treePlacements.length >= 2200) break;
       }
 
       if (treePlacements.length > 0) {
@@ -607,7 +664,20 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         treeTrunkRef.current = trunks;
         treeCrownRef.current = crowns;
       }
+    };
+
+    const delay = isPaintingRef.current ? 220 : 0;
+    if (delay === 0) {
+      rebuildTrees();
+    } else {
+      treeTimerRef.current = window.setTimeout(rebuildTrees, delay);
     }
+
+    return () => {
+      if (treeTimerRef.current !== null) {
+        window.clearTimeout(treeTimerRef.current);
+      }
+    };
   }, [grid, viewLayer, showVegetation]);
 
   // Rebuild Selection Gizmo + Height Ceiling Preview

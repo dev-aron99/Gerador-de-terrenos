@@ -763,7 +763,7 @@ where
     for (idx, &(tx, tz)) in regions.iter().enumerate() {
         let tile = world.get_or_load_tile(tx, tz)?;
         let mca_bytes = build_region_mca(
-            tile,
+            &tile,
             cfg.min_y,
             cfg.max_y,
             cfg.seed,

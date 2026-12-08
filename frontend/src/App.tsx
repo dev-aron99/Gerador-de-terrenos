@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { AreaOpPanel } from './components/AreaOpPanel';
 import { BrushPanel } from './components/BrushPanel';
+import { ContinentsPanel } from './components/ContinentsPanel';
 import { ExportModal } from './components/ExportModal';
 import { NewWorldModal } from './components/NewWorldModal';
 import { Viewport3D } from './components/Viewport3D';
@@ -10,6 +11,7 @@ import {
   AreaOperationRequest,
   BIOMES,
   BrushTool,
+  ContinentalRulesConfig,
   EditorMode,
   FalloffCurve,
   NoiseType,
@@ -40,13 +42,27 @@ export default function App() {
 
   const [centerX, setCenterX] = useState(0);
   const [centerZ, setCenterZ] = useState(0);
-  const [viewportRadius, setViewportRadius] = useState(320);
+  const [viewportRadius, setViewportRadius] = useState(256);
   const [lodStep, setLodStep] = useState(2);
+  const [viewportLoading, setViewportLoading] = useState(false);
 
   const [viewLayer, setViewLayer] = useState<ViewLayer>('biome');
   const [showVegetation, setShowVegetation] = useState(true);
   const [editorMode, setEditorMode] = useState<EditorMode>('select_rect');
-  const [activeTab, setActiveTab] = useState<'area' | 'brush'>('area');
+  const [activeTab, setActiveTab] = useState<'area' | 'brush' | 'continents'>('area');
+
+  // Continental rules state
+  const [draftRules, setDraftRules] = useState<ContinentalRulesConfig>({
+    enabled: false,
+    ocean_margin: 1800,
+    continents: [],
+  });
+  const [selectedContinentId, setSelectedContinentId] = useState<string | null>(null);
+  const [pickingContinentId, setPickingContinentId] = useState<string | null>(null);
+
+  const viewportAbortRef = useRef<AbortController | null>(null);
+  const brushInFlightRef = useRef(false);
+  const pendingBrushRef = useRef<{ wx: number; wz: number; targetHeight: number } | null>(null);
 
   // Area Selection & Height Limit Preview
   const [selection, setSelection] = useState<SelectionShape | null>(null);
@@ -91,7 +107,10 @@ export default function App() {
         setWorlds(list);
         if (list.length > 0) {
           setActiveWorld(list[0]);
-          await refreshWorldData(list[0].id, 0, 0, 320, 2);
+          setDraftRules(
+            list[0].continental_rules ?? { enabled: false, ocean_margin: 1800, continents: [] }
+          );
+          await refreshWorldData(list[0].id, 0, 0, 256, 2);
         }
       } catch (e) {
         setStatusMsg(`Erro ao conectar no motor Rust: ${e instanceof Error ? e.message : e}`);
@@ -99,19 +118,57 @@ export default function App() {
     })();
   }, []);
 
-  // Reload viewport when camera teleport/LOD changes
+  // Reload viewport when camera teleport/LOD changes (cancelling superseded in-flight requests)
   const loadViewport = useCallback(
     async (cx: number, cz: number, rad = viewportRadius, step = lodStep) => {
       if (!activeWorld) return;
+      viewportAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      viewportAbortRef.current = ctrl;
+
       setCenterX(cx);
       setCenterZ(cz);
       setViewportRadius(rad);
       setLodStep(step);
-      const vp = await api.getViewport(activeWorld.id, cx, cz, rad, step);
-      setGrid(vp);
+      setViewportLoading(true);
+      try {
+        const vp = await api.getViewport(activeWorld.id, cx, cz, rad, step, ctrl.signal);
+        setGrid(vp);
+      } catch (e) {
+        if ((e as Error)?.name !== 'AbortError') {
+          setStatusMsg(`Erro 3D: ${e instanceof Error ? e.message : e}`);
+        }
+      } finally {
+        if (viewportAbortRef.current === ctrl) {
+          setViewportLoading(false);
+        }
+      }
     },
     [activeWorld, viewportRadius, lodStep]
   );
+
+  const handleApplyContinents = async (rules: ContinentalRulesConfig, clearEdited: boolean) => {
+    if (!activeWorld) return;
+    setBusy(true);
+    setStatusMsg('Aplicando regras continentais no mapa 50k...');
+    try {
+      const updated = await api.updateContinents(activeWorld.id, rules, clearEdited);
+      setActiveWorld(updated);
+      setWorlds((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+      setDraftRules(updated.continental_rules);
+      setPickingContinentId(null);
+      await refreshWorldData(updated.id);
+      setStatusMsg(
+        updated.continental_rules.enabled
+          ? `Regras continentais aplicadas (${updated.continental_rules.continents.length} continentes).`
+          : 'Modo continental desativado (geração procedural livre).'
+      );
+    } catch (e) {
+      setStatusMsg(`Erro continentes: ${e instanceof Error ? e.message : e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleApplyAreaOp = async (req: AreaOperationRequest) => {
     if (!activeWorld) return;
@@ -131,39 +188,51 @@ export default function App() {
   const handleBrushStroke = useCallback(
     async (wx: number, wz: number, targetHeight: number) => {
       if (!activeWorld) return;
+      if (brushInFlightRef.current) {
+        pendingBrushRef.current = { wx, wz, targetHeight };
+        return;
+      }
+      brushInFlightRef.current = true;
       try {
-        await api.applyBrush(activeWorld.id, {
-          tool: brushTool,
-          x: wx,
-          z: wz,
-          radius: brushRadius,
-          strength: brushStrength,
-          falloff: brushFalloff,
-          target_height: targetHeight,
-          max_height_limit: enableBrushMax ? brushMaxLimit : null,
-          value: paintValue,
-          biome: paintBiome,
-          material: paintMaterial,
-          noise:
-            brushTool === 'noise'
-              ? {
-                  noise_type: brushNoiseType,
-                  seed: activeWorld.seed,
-                  scale: 64,
-                  octaves: 4,
-                  lacunarity: 2.0,
-                  persistence: 0.5,
-                  amplitude: 10,
-                  offset: 0,
-                  domain_warp: 12,
-                  blend_mode: 'add',
-                }
-              : null,
-        });
-        const vp = await api.getViewport(activeWorld.id, centerX, centerZ, viewportRadius, lodStep);
-        setGrid(vp);
+        let cur: { wx: number; wz: number; targetHeight: number } | null = { wx, wz, targetHeight };
+        while (cur) {
+          pendingBrushRef.current = null;
+          await api.applyBrush(activeWorld.id, {
+            tool: brushTool,
+            x: cur.wx,
+            z: cur.wz,
+            radius: brushRadius,
+            strength: brushStrength,
+            falloff: brushFalloff,
+            target_height: cur.targetHeight,
+            max_height_limit: enableBrushMax ? brushMaxLimit : null,
+            value: paintValue,
+            biome: paintBiome,
+            material: paintMaterial,
+            noise:
+              brushTool === 'noise'
+                ? {
+                    noise_type: brushNoiseType,
+                    seed: activeWorld.seed,
+                    scale: 64,
+                    octaves: 4,
+                    lacunarity: 2.0,
+                    persistence: 0.5,
+                    amplitude: 10,
+                    offset: 0,
+                    domain_warp: 12,
+                    blend_mode: 'add',
+                  }
+                : null,
+          });
+          const vp = await api.getViewport(activeWorld.id, centerX, centerZ, viewportRadius, lodStep);
+          setGrid(vp);
+          cur = pendingBrushRef.current;
+        }
       } catch (e) {
         setStatusMsg(`Erro pincel: ${e instanceof Error ? e.message : e}`);
+      } finally {
+        brushInFlightRef.current = false;
       }
     },
     [
@@ -239,6 +308,9 @@ export default function App() {
               const found = worlds.find((w) => w.id === e.target.value);
               if (found) {
                 setActiveWorld(found);
+                setDraftRules(
+                  found.continental_rules ?? { enabled: false, ocean_margin: 1800, continents: [] }
+                );
                 setSelection(null);
                 await refreshWorldData(found.id, 0, 0, viewportRadius, lodStep);
               }
@@ -336,6 +408,20 @@ export default function App() {
             cameraCenterX={centerX}
             cameraCenterZ={centerZ}
             viewportRadius={viewportRadius}
+            continents={draftRules.continents}
+            continentsEnabled={draftRules.enabled}
+            selectedContinentId={selectedContinentId}
+            pickingContinentId={pickingContinentId}
+            onPlaceContinent={(id, wx, wz) => {
+              setDraftRules((prev) => ({
+                ...prev,
+                continents: prev.continents.map((c) =>
+                  c.id === id ? { ...c, center_x: wx, center_z: wz } : c
+                ),
+              }));
+              setPickingContinentId(null);
+              setStatusMsg(`Continente movido para (${wx}, ${wz}). Clique em "Aplicar Regras Continentais".`);
+            }}
             onTeleport={(wx, wz) => loadViewport(wx, wz)}
           />
 
@@ -397,6 +483,7 @@ export default function App() {
                   className="rounded bg-slate-950 border border-slate-700 px-2 py-1 text-[11px]"
                 >
                   <option value={160}>320×320 (1:1)</option>
+                  <option value={256}>512×512 (Rápido)</option>
                   <option value={320}>640×640 (LOD 2)</option>
                   <option value={640}>1280×1280 (LOD 4)</option>
                   <option value={1536}>3072×3072 (LOD 8)</option>
@@ -444,6 +531,11 @@ export default function App() {
 
         {/* Center 3D WebGL Viewport */}
         <main className="flex-1 relative min-w-0">
+          {viewportLoading && (
+            <div className="pointer-events-none absolute top-3 right-3 z-20 rounded bg-slate-900/90 border border-cyan-500/50 px-2.5 py-1 text-xs text-cyan-300 backdrop-blur">
+              Atualizando 3D...
+            </div>
+          )}
           <Viewport3D
             grid={grid}
             viewLayer={viewLayer}
@@ -461,9 +553,9 @@ export default function App() {
           />
         </main>
 
-        {/* Right Inspector: Area Operations (Selection + Height Limit + Noise + Edge Smooth) & Brushes */}
+        {/* Right Inspector: Area Operations, Brushes & Continental Rules */}
         <aside className="w-80 shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col min-h-0">
-          <div className="grid grid-cols-2 border-b border-slate-800 text-xs font-semibold">
+          <div className="grid grid-cols-3 border-b border-slate-800 text-[11px] font-semibold">
             <button
               onClick={() => {
                 setActiveTab('area');
@@ -475,7 +567,7 @@ export default function App() {
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              Área + Altura + Ruído
+              Área & Ruído
             </button>
             <button
               onClick={() => {
@@ -489,6 +581,19 @@ export default function App() {
               }`}
             >
               Pincéis 3D
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('continents');
+                setEditorMode('navigate');
+              }}
+              className={`py-2.5 border-b-2 transition ${
+                activeTab === 'continents'
+                  ? 'border-amber-400 text-amber-300 bg-slate-900'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Continentes
             </button>
           </div>
 
@@ -506,7 +611,7 @@ export default function App() {
                 worldMinY={activeWorld?.min_y ?? -64}
                 worldMaxY={activeWorld?.max_y ?? 384}
               />
-            ) : (
+            ) : activeTab === 'brush' ? (
               <BrushPanel
                 tool={brushTool}
                 setTool={setBrushTool}
@@ -528,6 +633,20 @@ export default function App() {
                 setPaintMaterial={setPaintMaterial}
                 noiseType={brushNoiseType}
                 setNoiseType={setBrushNoiseType}
+              />
+            ) : (
+              <ContinentsPanel
+                worldSizeBlocks={activeWorld?.size_blocks ?? 50000}
+                worldMaxY={activeWorld?.max_y ?? 384}
+                rules={draftRules}
+                setRules={setDraftRules}
+                selectedId={selectedContinentId}
+                setSelectedId={setSelectedContinentId}
+                pickingId={pickingContinentId}
+                setPickingId={setPickingContinentId}
+                busy={busy}
+                onApply={handleApplyContinents}
+                onTeleport={(wx, wz) => loadViewport(wx, wz)}
               />
             )}
           </div>

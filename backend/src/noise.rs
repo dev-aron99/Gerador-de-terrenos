@@ -1,4 +1,7 @@
-use crate::types::{BiomeId, MacroClimateConfig, MaterialId, NoiseOpSpec, NoiseType};
+use crate::types::{
+    BiomeId, ContinentClimate, ContinentRule, ContinentalRulesConfig, MacroClimateConfig,
+    MaterialId, NoiseOpSpec, NoiseType,
+};
 
 #[inline]
 pub fn splitmix64(mut x: u64) -> u64 {
@@ -205,6 +208,15 @@ pub struct ColumnSample {
     pub water_level: f32,
 }
 
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Deterministic macro generator for any coordinate inside a 50k x 50k world.
 pub fn sample_macro_column(
     wx: i32,
@@ -214,6 +226,7 @@ pub fn sample_macro_column(
     min_y: i32,
     max_y: i32,
     cfg: &MacroClimateConfig,
+    continental_rules: &ContinentalRulesConfig,
 ) -> ColumnSample {
     let x = wx as f32;
     let z = wz as f32;
@@ -232,7 +245,6 @@ pub fn sample_macro_column(
     );
 
     // Mountain ridge belts where continentalness is positive
-    let m_mask = ((cont + 0.15) * 1.4).clamp(0.0, 1.0);
     let ridges = ridged_fbm(
         (x + warp_x * 0.5) / cfg.mountain_scale.max(100.0),
         (z + warp_z * 0.5) / cfg.mountain_scale.max(100.0),
@@ -254,12 +266,75 @@ pub fn sample_macro_column(
     let river_factor = (1.0 - (river_val / 0.036).min(1.0)).powf(2.0);
 
     let sea = sea_level as f32;
-    let mut height = sea + cont * (cfg.base_amplitude * 0.55)
-        + (ridges.powf(1.6) * m_mask * cfg.base_amplitude)
-        + detail * 14.0;
+    let mut height;
+    let mut on_land = cont > -0.04;
+    let mut best_continent: Option<(&ContinentRule, f32)> = None;
+
+    if continental_rules.enabled && !continental_rules.continents.is_empty() {
+        let mut best_land = 0.0_f32;
+        let mut min_d = f32::INFINITY;
+        let mut winner: Option<&ContinentRule> = None;
+
+        // Evaluate coastline organic warp once per sample
+        let coast_n1 = simplex2(x / 1600.0, z / 1600.0, seed ^ 0x771);
+        let coast_n2 = simplex2(x / 450.0 + 19.3, z / 450.0 - 11.7, seed ^ 0x772);
+        let base_coast_warp = coast_n1 * 0.24 + coast_n2 * 0.09;
+
+        for c in &continental_rules.continents {
+            let radius = (c.size_blocks * 0.5).max(250.0);
+            let dx = x - c.center_x;
+            let dz = z - c.center_z;
+            let rad = (-c.rotation_deg).to_radians();
+            let (sin_r, cos_r) = rad.sin_cos();
+            let rx = (dx * cos_r - dz * sin_r) / radius;
+            let aspect = c.aspect_ratio.clamp(0.4, 2.5);
+            let rz = (dx * sin_r + dz * cos_r) / (radius * aspect);
+
+            let rough = c.coastline_roughness.clamp(0.0, 1.5);
+            let d = (rx * rx + rz * rz).sqrt() + base_coast_warp * rough;
+            if d < min_d {
+                min_d = d;
+            }
+            let land_i = 1.0 - smoothstep(0.28, 1.02, d);
+            if land_i > best_land {
+                best_land = land_i;
+                winner = Some(c);
+            }
+        }
+
+        if best_land <= 0.001 {
+            // Guaranteed open ocean outside the N configured continents
+            let shelf = smoothstep(1.0, 1.45, min_d);
+            height = sea - 4.0 - shelf * 24.0 + detail * 2.2;
+            on_land = false;
+        } else {
+            let c = winner.unwrap();
+            best_continent = Some((c, best_land));
+            on_land = best_land > 0.14;
+
+            let max_gain = (c.max_elevation.min((max_y - 4) as f32) - sea).max(16.0);
+            let rolling = (0.5 + detail * 0.5).clamp(0.0, 1.0);
+            let interior_plateau = smoothstep(0.10, 0.55, best_land);
+            let mountain_mask = smoothstep(0.32, 0.85, best_land);
+            let inland_hills = interior_plateau * (0.14 * max_gain + rolling * 0.18 * max_gain);
+            let peaks = ridges.powf(1.55) * mountain_mask * (max_gain * 0.68);
+            let coastal_ramp = smoothstep(0.0, 0.25, best_land) * 6.0 - (1.0 - smoothstep(0.0, 0.18, best_land)) * 6.0;
+            height = sea + coastal_ramp + inland_hills + peaks + detail * 6.0;
+
+            if height > c.max_elevation {
+                let excess = height - c.max_elevation;
+                height = c.max_elevation - 8.0 + 8.0 * ((excess + 8.0) / 8.0).tanh();
+            }
+        }
+    } else {
+        let m_mask = ((cont + 0.15) * 1.4).clamp(0.0, 1.0);
+        height = sea + cont * (cfg.base_amplitude * 0.55)
+            + (ridges.powf(1.6) * m_mask * cfg.base_amplitude)
+            + detail * 14.0;
+    }
 
     // Carve rivers down toward sea level - 3 when on land
-    if cont > -0.04 && river_factor > 0.01 && height < sea + 65.0 {
+    if on_land && river_factor > 0.01 && height < sea + 65.0 {
         let river_target = sea - 3.5;
         let carve_blend = river_factor * (1.0 - ((height - sea) / 65.0).clamp(0.0, 1.0));
         height = lerp(height, river_target, carve_blend * 0.88);
@@ -279,7 +354,7 @@ pub fn sample_macro_column(
     ) * 0.85;
     let alt_above_sea = (height - sea).max(0.0);
     let lapse = (alt_above_sea / 180.0) * 0.75;
-    let temperature = (0.65 + lat_temp + climate_temp + cfg.temperature_bias - lapse).clamp(-0.6, 2.0);
+    let mut temperature = (0.65 + lat_temp + climate_temp + cfg.temperature_bias - lapse).clamp(-0.6, 2.0);
 
     // Moisture
     let raw_moist = fbm_simplex(
@@ -290,9 +365,29 @@ pub fn sample_macro_column(
         2.0,
         0.5,
     );
-    let moisture = (0.5 + raw_moist * 0.55 + cfg.moisture_bias).clamp(0.0, 1.0);
+    let mut moisture = (0.5 + raw_moist * 0.55 + cfg.moisture_bias).clamp(0.0, 1.0);
 
-    let is_river = cont > -0.04 && river_factor > 0.55 && height <= sea + 1.5;
+    // Apply per-continent climate bias when Continental Rules are enabled
+    if let Some((c, land_w)) = best_continent {
+        let c_blend = smoothstep(0.08, 0.55, land_w);
+        if c_blend > 0.0 {
+            let target_clim = match c.climate {
+                ContinentClimate::Auto => None,
+                ContinentClimate::Temperate => Some((0.62 - lapse * 0.65, 0.55)),
+                ContinentClimate::Frozen => Some((-0.25 - lapse * 0.4, 0.55)),
+                ContinentClimate::Desert => Some((1.45 - lapse * 0.5, 0.15)),
+                ContinentClimate::Tropical => Some((1.25 - lapse * 0.5, 0.88)),
+                ContinentClimate::Badlands => Some((1.35 - lapse * 0.4, 0.22)),
+                ContinentClimate::CherryHighlands => Some((0.55 - lapse * 0.35, 0.66)),
+            };
+            if let Some((ct, cm)) = target_clim {
+                temperature = lerp(temperature, ct + climate_temp * 0.22, c_blend).clamp(-0.6, 2.0);
+                moisture = lerp(moisture, cm + raw_moist * 0.15, c_blend).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    let is_river = on_land && river_factor > 0.55 && height <= sea + 1.5;
     let (biome, material, vegetation) = classify_column(
         height,
         sea,

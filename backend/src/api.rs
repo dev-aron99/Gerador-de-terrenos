@@ -1,16 +1,16 @@
 use crate::mca::export_world_zip;
 use crate::terrain::{
     WorldManager, apply_area_operation, apply_brush_stroke, compute_world_overview,
-    query_viewport_grid,
+    encode_overview_bin_gz, encode_viewport_bin_gz, query_viewport_grid,
 };
 use crate::types::{
     AreaOperationRequest, BrushStrokeRequest, CreateWorldRequest, ExportJobStatus,
-    ExportWorldRequest, ViewportQuery,
+    ExportWorldRequest, UpdateContinentsRequest, ViewportQuery,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -27,8 +27,11 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/worlds", get(list_worlds).post(create_world))
         .route("/api/worlds/:id", get(get_world))
+        .route("/api/worlds/:id/continents", put(update_continents))
         .route("/api/worlds/:id/overview", get(get_overview))
+        .route("/api/worlds/:id/overview.bin", get(get_overview_bin))
         .route("/api/worlds/:id/viewport", get(get_viewport))
+        .route("/api/worlds/:id/viewport.bin", get(get_viewport_bin))
         .route("/api/worlds/:id/area-op", post(run_area_op))
         .route("/api/worlds/:id/brush", post(run_brush))
         .route("/api/worlds/:id/undo", post(run_undo))
@@ -115,6 +118,83 @@ async fn get_viewport(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
     Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+async fn get_overview_bin(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<OverviewParams>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let world = state
+        .world_manager
+        .get_world(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    let grid = params.grid_size.unwrap_or(240);
+    let gz = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let ov = {
+            let mut w = world.lock().unwrap();
+            compute_world_overview(&mut w, grid)?
+        };
+        encode_overview_bin_gz(&ov)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_ENCODING, "gzip"),
+        ],
+        gz,
+    ))
+}
+
+async fn get_viewport_bin(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ViewportQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let world = state
+        .world_manager
+        .get_world(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    let gz = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let vp = {
+            let mut w = world.lock().unwrap();
+            query_viewport_grid(&mut w, &query)?
+        };
+        encode_viewport_bin_gz(&vp)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_ENCODING, "gzip"),
+        ],
+        gz,
+    ))
+}
+
+async fn update_continents(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateContinentsRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let world = state
+        .world_manager
+        .get_world(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    let clear = req.clear_edited_tiles.unwrap_or(false);
+    let cfg = world
+        .lock()
+        .unwrap()
+        .update_continental_rules(req.continental_rules, clear)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "world": cfg })))
 }
 
 async fn run_area_op(

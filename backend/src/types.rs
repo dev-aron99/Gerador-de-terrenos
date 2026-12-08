@@ -304,6 +304,57 @@ impl Default for MacroClimateConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinentClimate {
+    #[default]
+    Auto,
+    Temperate,
+    Frozen,
+    Desert,
+    Tropical,
+    Badlands,
+    CherryHighlands,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinentRule {
+    pub id: String,
+    pub name: String,
+    pub center_x: f32,
+    pub center_z: f32,
+    pub size_blocks: f32,
+    pub aspect_ratio: f32,
+    pub rotation_deg: f32,
+    pub coastline_roughness: f32,
+    pub max_elevation: f32,
+    #[serde(default)]
+    pub climate: ContinentClimate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinentalRulesConfig {
+    pub enabled: bool,
+    pub ocean_margin: f32,
+    pub continents: Vec<ContinentRule>,
+}
+
+impl Default for ContinentalRulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ocean_margin: 1800.0,
+            continents: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateContinentsRequest {
+    pub continental_rules: ContinentalRulesConfig,
+    pub clear_edited_tiles: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldConfig {
     pub id: String,
@@ -317,6 +368,8 @@ pub struct WorldConfig {
     pub max_y: i32,
     pub sea_level: i32,
     pub macro_climate: MacroClimateConfig,
+    #[serde(default)]
+    pub continental_rules: ContinentalRulesConfig,
     pub edited_tiles_count: usize,
 }
 
@@ -329,6 +382,7 @@ pub struct CreateWorldRequest {
     pub max_y: Option<i32>,
     pub sea_level: Option<i32>,
     pub macro_climate: Option<MacroClimateConfig>,
+    pub continental_rules: Option<ContinentalRulesConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

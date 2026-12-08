@@ -1,6 +1,7 @@
 import type {
   AreaOperationRequest,
   BrushStrokeRequest,
+  ContinentalRulesConfig,
   ExportJobStatus,
   OverviewResponse,
   ViewportGridResponse,
@@ -46,8 +47,68 @@ export const api = {
     return data.world;
   },
 
-  async getOverview(worldId: string, gridSize = 256): Promise<OverviewResponse> {
-    return jsonFetch<OverviewResponse>(`/api/worlds/${worldId}/overview?grid_size=${gridSize}`);
+  async updateContinents(
+    worldId: string,
+    continentalRules: ContinentalRulesConfig,
+    clearEditedTiles = false
+  ): Promise<WorldConfig> {
+    const data = await jsonFetch<{ world: WorldConfig }>(`/api/worlds/${worldId}/continents`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        continental_rules: continentalRules,
+        clear_edited_tiles: clearEditedTiles,
+      }),
+    });
+    return data.world;
+  },
+
+  async getOverview(worldId: string, gridSize = 240, signal?: AbortSignal): Promise<OverviewResponse> {
+    const res = await fetch(`/api/worlds/${worldId}/overview.bin?grid_size=${gridSize}`, { signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const buf = await res.arrayBuffer();
+    const view = new DataView(buf);
+    const size_blocks = view.getInt32(0, true);
+    const grid_size = view.getInt32(4, true);
+    const sea_level = view.getInt32(8, true);
+    const editedCount = view.getInt32(12, true);
+
+    const count = grid_size * grid_size;
+    let off = 16;
+    const heights = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 2) {
+      heights[i] = view.getInt16(off, true) / 16.0;
+    }
+    const temperatures = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 1) {
+      temperatures[i] = view.getInt8(off) / 60.0;
+    }
+    const moistures = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 1) {
+      moistures[i] = view.getUint8(off) / 255.0;
+    }
+    const biomes = new Uint8Array(buf, off, count);
+    off += count;
+    const vegetation = new Uint8Array(buf, off, count);
+    off += count;
+    const edited_tiles: [number, number][] = [];
+    for (let i = 0; i < editedCount; i++, off += 8) {
+      edited_tiles.push([view.getInt32(off, true), view.getInt32(off + 4, true)]);
+    }
+
+    return {
+      size_blocks,
+      grid_size,
+      blocks_per_cell: size_blocks / grid_size,
+      sea_level,
+      heights,
+      temperatures,
+      moistures,
+      biomes,
+      vegetation,
+      edited_tiles,
+    };
   },
 
   async getViewport(
@@ -55,7 +116,8 @@ export const api = {
     centerX: number,
     centerZ: number,
     radius: number,
-    step: number
+    step: number,
+    signal?: AbortSignal
   ): Promise<ViewportGridResponse> {
     const params = new URLSearchParams({
       center_x: String(Math.round(centerX)),
@@ -63,7 +125,57 @@ export const api = {
       radius: String(Math.round(radius)),
       step: String(Math.max(1, Math.round(step))),
     });
-    return jsonFetch<ViewportGridResponse>(`/api/worlds/${worldId}/viewport?${params}`);
+    const res = await fetch(`/api/worlds/${worldId}/viewport.bin?${params}`, { signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const buf = await res.arrayBuffer();
+    const view = new DataView(buf);
+    const origin_x = view.getInt32(0, true);
+    const origin_z = view.getInt32(4, true);
+    const actual_step = view.getInt32(8, true);
+    const width = view.getInt32(12, true);
+    const depth = view.getInt32(16, true);
+    const min_y = view.getInt32(20, true);
+    const max_y = view.getInt32(24, true);
+    const sea_level = view.getInt32(28, true);
+
+    const count = width * depth;
+    let off = 32;
+    const heights = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 2) {
+      heights[i] = view.getInt16(off, true) / 16.0;
+    }
+    const temperatures = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 1) {
+      temperatures[i] = view.getInt8(off) / 60.0;
+    }
+    const moistures = new Float32Array(count);
+    for (let i = 0; i < count; i++, off += 1) {
+      moistures[i] = view.getUint8(off) / 255.0;
+    }
+    const vegetation = new Uint8Array(buf, off, count);
+    off += count;
+    const biomes = new Uint8Array(buf, off, count);
+    off += count;
+    const materials = new Uint8Array(buf, off, count);
+
+    return {
+      origin_x,
+      origin_z,
+      step: actual_step,
+      width,
+      depth,
+      min_y,
+      max_y,
+      sea_level,
+      heights,
+      temperatures,
+      moistures,
+      vegetation,
+      biomes,
+      materials,
+    };
   },
 
   async applyAreaOp(worldId: string, op: AreaOperationRequest): Promise<{ modified_tiles: number }> {

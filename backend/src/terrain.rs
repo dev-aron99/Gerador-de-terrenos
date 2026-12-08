@@ -1,13 +1,14 @@
 use crate::noise::{classify_column, sample_macro_column, sample_noise_spec};
 use crate::types::{
-    AreaOperationRequest, BiomeId, BlendMode, BrushStrokeRequest, BrushTool, CreateWorldRequest,
-    FalloffCurve, HeightClampMode, MacroClimateConfig, MaterialId, OverviewResponse,
-    SelectionShape, TILE_SIZE, ViewportGridResponse, ViewportQuery, WorldConfig,
+    AreaOperationRequest, BiomeId, BlendMode, BrushStrokeRequest, BrushTool,
+    ContinentalRulesConfig, CreateWorldRequest, FalloffCurve, HeightClampMode, MacroClimateConfig,
+    MaterialId, OverviewResponse, SelectionShape, TILE_SIZE, ViewportGridResponse, ViewportQuery,
+    WorldConfig,
 };
 use anyhow::{Result, anyhow};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
 use lru::LruCache;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +70,7 @@ impl TileData {
                         cfg.min_y,
                         cfg.max_y,
                         &cfg.macro_climate,
+                        &cfg.continental_rules,
                     );
                     h.push(col.height);
                     t.push(col.temperature);
@@ -207,13 +209,13 @@ impl TileData {
 }
 
 pub struct UndoEntry {
-    pub tiles: HashMap<(i32, i32), TileData>,
+    pub tiles: HashMap<(i32, i32), Arc<TileData>>,
 }
 
 pub struct WorldInstance {
     pub config: WorldConfig,
     pub root_dir: PathBuf,
-    pub tile_cache: LruCache<(i32, i32), TileData>,
+    pub tile_cache: LruCache<(i32, i32), Arc<TileData>>,
     pub edited_tiles: HashSet<(i32, i32)>,
     pub undo_stack: Vec<UndoEntry>,
     pub redo_stack: Vec<UndoEntry>,
@@ -236,7 +238,7 @@ impl WorldInstance {
         Ok(())
     }
 
-    pub fn get_or_load_tile(&mut self, tx: i32, tz: i32) -> Result<&TileData> {
+    pub fn get_or_load_tile(&mut self, tx: i32, tz: i32) -> Result<Arc<TileData>> {
         if !self.tile_cache.contains(&(tx, tz)) {
             let path = self.tile_path(tx, tz);
             let tile = if path.exists() {
@@ -244,14 +246,14 @@ impl WorldInstance {
             } else {
                 TileData::generate_procedural(tx, tz, &self.config)
             };
-            self.tile_cache.put((tx, tz), tile);
+            self.tile_cache.put((tx, tz), Arc::new(tile));
         }
-        Ok(self.tile_cache.get(&(tx, tz)).unwrap())
+        Ok(self.tile_cache.get(&(tx, tz)).unwrap().clone())
     }
 
     pub fn clone_tile(&mut self, tx: i32, tz: i32) -> Result<TileData> {
-        let t = self.get_or_load_tile(tx, tz)?.clone();
-        Ok(t)
+        let t = self.get_or_load_tile(tx, tz)?;
+        Ok((*t).clone())
     }
 
     pub fn commit_tile(&mut self, mut tile: TileData) -> Result<()> {
@@ -261,14 +263,14 @@ impl WorldInstance {
         tile.save_to_path(&path)?;
         self.edited_tiles.insert(key);
         self.config.edited_tiles_count = self.edited_tiles.len();
-        self.tile_cache.put(key, tile);
+        self.tile_cache.put(key, Arc::new(tile));
         Ok(())
     }
 
     pub fn push_undo(&mut self, keys: &[(i32, i32)]) -> Result<()> {
         let mut snapshot = HashMap::new();
         for &k in keys {
-            let tile = self.clone_tile(k.0, k.1)?;
+            let tile = self.get_or_load_tile(k.0, k.1)?;
             snapshot.insert(k, tile);
         }
         self.undo_stack.push(UndoEntry { tiles: snapshot });
@@ -285,11 +287,10 @@ impl WorldInstance {
         };
         let mut redo_map = HashMap::new();
         for (&key, old_tile) in &entry.tiles {
-            let current = self.clone_tile(key.0, key.1)?;
+            let current = self.get_or_load_tile(key.0, key.1)?;
             redo_map.insert(key, current);
-            let restored = old_tile.clone();
-            restored.save_to_path(&self.tile_path(key.0, key.1))?;
-            self.tile_cache.put(key, restored);
+            old_tile.save_to_path(&self.tile_path(key.0, key.1))?;
+            self.tile_cache.put(key, old_tile.clone());
         }
         self.redo_stack.push(UndoEntry { tiles: redo_map });
         Ok(true)
@@ -301,14 +302,39 @@ impl WorldInstance {
         };
         let mut undo_map = HashMap::new();
         for (&key, next_tile) in &entry.tiles {
-            let current = self.clone_tile(key.0, key.1)?;
+            let current = self.get_or_load_tile(key.0, key.1)?;
             undo_map.insert(key, current);
-            let restored = next_tile.clone();
-            restored.save_to_path(&self.tile_path(key.0, key.1))?;
-            self.tile_cache.put(key, restored);
+            next_tile.save_to_path(&self.tile_path(key.0, key.1))?;
+            self.tile_cache.put(key, next_tile.clone());
         }
         self.undo_stack.push(UndoEntry { tiles: undo_map });
         Ok(true)
+    }
+
+    pub fn update_continental_rules(
+        &mut self,
+        rules: ContinentalRulesConfig,
+        clear_edited: bool,
+    ) -> Result<WorldConfig> {
+        self.config.continental_rules = rules;
+        self.tile_cache.clear();
+        if clear_edited {
+            let tiles_dir = self.tiles_dir();
+            if tiles_dir.exists() {
+                for entry in fs::read_dir(&tiles_dir)?.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("tforge") {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+            self.edited_tiles.clear();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.config.edited_tiles_count = 0;
+        }
+        self.save_config()?;
+        Ok(self.config.clone())
     }
 }
 
@@ -407,6 +433,9 @@ impl WorldManager {
             max_y: req.max_y.unwrap_or(384).clamp(256, 1024),
             sea_level: req.sea_level.unwrap_or(62),
             macro_climate: req.macro_climate.unwrap_or_else(MacroClimateConfig::default),
+            continental_rules: req
+                .continental_rules
+                .unwrap_or_else(ContinentalRulesConfig::default),
             edited_tiles_count: 0,
         };
 
@@ -441,6 +470,7 @@ impl WorldManager {
             max_y: Some(384),
             sea_level: Some(62),
             macro_climate: None,
+            continental_rules: None,
         })
     }
 }
@@ -482,12 +512,12 @@ pub fn compute_world_overview(world: &mut WorldInstance, grid_size: usize) -> Re
     let blocks_per_cell = size_blocks as f32 / grid_size as f32;
     let cfg = world.config.clone();
 
-    // Load edited tiles that might overlap sampled cells (lazy map for fast read)
+    // Load edited tiles that might overlap sampled cells (zero-copy Arc map)
     let edited_keys: Vec<(i32, i32)> = world.edited_tiles.iter().copied().collect();
-    let mut edited_map: HashMap<(i32, i32), TileData> = HashMap::new();
+    let mut edited_map: HashMap<(i32, i32), Arc<TileData>> = HashMap::new();
     for &(tx, tz) in &edited_keys {
         if let Ok(tile) = world.get_or_load_tile(tx, tz) {
-            edited_map.insert((tx, tz), tile.clone());
+            edited_map.insert((tx, tz), tile);
         }
     }
 
@@ -520,6 +550,7 @@ pub fn compute_world_overview(world: &mut WorldInstance, grid_size: usize) -> Re
                         cfg.min_y,
                         cfg.max_y,
                         &cfg.macro_climate,
+                        &cfg.continental_rules,
                     );
                     h_row.push(col.height);
                     t_row.push(col.temperature);
@@ -562,6 +593,7 @@ pub fn compute_world_overview(world: &mut WorldInstance, grid_size: usize) -> Re
 }
 
 /// Extract a 3D viewport height/attribute grid around (center_x, center_z) with LOD step.
+/// Unedited regions are sampled directly in parallel without materializing full 512x512 tiles.
 pub fn query_viewport_grid(world: &mut WorldInstance, q: &ViewportQuery) -> Result<ViewportGridResponse> {
     let step = q.step.clamp(1, 32);
     let radius = q.radius.clamp(32, 4096);
@@ -575,68 +607,84 @@ pub fn query_viewport_grid(world: &mut WorldInstance, q: &ViewportQuery) -> Resu
     let min_tz = origin_z.div_euclid(TILE_SIZE as i32);
     let max_tz = (origin_z + (depth as i32 - 1) * step).div_euclid(TILE_SIZE as i32);
 
-    // Pre-fetch touched tiles
-    let mut tiles: HashMap<(i32, i32), TileData> = HashMap::new();
+    // Pre-fetch ONLY already-cached or edited tiles (Arc pointer clone, zero tile payload copy)
+    let mut tiles: HashMap<(i32, i32), Arc<TileData>> = HashMap::new();
     for tz in min_tz..=max_tz {
         for tx in min_tx..=max_tx {
-            if !world.tile_cache.contains(&(tx, tz))
-                && !world.edited_tiles.contains(&(tx, tz))
-                && step >= 4
-            {
-                // For wide LOD >= 4 on unedited tiles, fast macro sample directly
-                continue;
+            if world.tile_cache.contains(&(tx, tz)) || world.edited_tiles.contains(&(tx, tz)) {
+                let t = world.get_or_load_tile(tx, tz)?;
+                tiles.insert((tx, tz), t);
             }
-            let t = world.get_or_load_tile(tx, tz)?.clone();
-            tiles.insert((tx, tz), t);
         }
     }
 
-    let total = width * depth;
-    let mut heights = vec![0.0; total];
-    let mut temperatures = vec![0.0; total];
-    let mut moistures = vec![0.0; total];
-    let mut vegetation = vec![0; total];
-    let mut biomes = vec![0; total];
-    let mut materials = vec![0; total];
-    let mut water_levels = vec![0.0; total];
+    let cfg = world.config.clone();
 
-    let cfg = &world.config;
-
-    for gz in 0..depth {
-        let wz = origin_z + gz as i32 * step;
-        let (tz, lz) = block_to_tile_coord(wz);
-        for gx in 0..width {
-            let wx = origin_x + gx as i32 * step;
-            let (tx, lx) = block_to_tile_coord(wx);
-            let out_idx = gz * width + gx;
-            if let Some(tile) = tiles.get(&(tx, tz)) {
-                let tidx = lz * TILE_SIZE + lx;
-                heights[out_idx] = tile.heights[tidx];
-                temperatures[out_idx] = tile.temperatures[tidx];
-                moistures[out_idx] = tile.moistures[tidx];
-                vegetation[out_idx] = tile.vegetation[tidx];
-                biomes[out_idx] = tile.biomes[tidx];
-                materials[out_idx] = tile.materials[tidx];
-                water_levels[out_idx] = tile.water_levels[tidx];
-            } else {
-                let col = sample_macro_column(
-                    wx,
-                    wz,
-                    cfg.seed,
-                    cfg.sea_level,
-                    cfg.min_y,
-                    cfg.max_y,
-                    &cfg.macro_climate,
-                );
-                heights[out_idx] = col.height;
-                temperatures[out_idx] = col.temperature;
-                moistures[out_idx] = col.moisture;
-                vegetation[out_idx] = col.vegetation;
-                biomes[out_idx] = col.biome as u16;
-                materials[out_idx] = col.material as u8;
-                water_levels[out_idx] = col.water_level;
+    let rows: Vec<_> = (0..depth)
+        .into_par_iter()
+        .map(|gz| {
+            let wz = origin_z + gz as i32 * step;
+            let (tz, lz) = block_to_tile_coord(wz);
+            let mut h_row = Vec::with_capacity(width);
+            let mut t_row = Vec::with_capacity(width);
+            let mut m_row = Vec::with_capacity(width);
+            let mut v_row = Vec::with_capacity(width);
+            let mut b_row = Vec::with_capacity(width);
+            let mut mat_row = Vec::with_capacity(width);
+            let mut w_row = Vec::with_capacity(width);
+            for gx in 0..width {
+                let wx = origin_x + gx as i32 * step;
+                let (tx, lx) = block_to_tile_coord(wx);
+                if let Some(tile) = tiles.get(&(tx, tz)) {
+                    let tidx = lz * TILE_SIZE + lx;
+                    h_row.push(tile.heights[tidx]);
+                    t_row.push(tile.temperatures[tidx]);
+                    m_row.push(tile.moistures[tidx]);
+                    v_row.push(tile.vegetation[tidx]);
+                    b_row.push(tile.biomes[tidx]);
+                    mat_row.push(tile.materials[tidx]);
+                    w_row.push(tile.water_levels[tidx]);
+                } else {
+                    let col = sample_macro_column(
+                        wx,
+                        wz,
+                        cfg.seed,
+                        cfg.sea_level,
+                        cfg.min_y,
+                        cfg.max_y,
+                        &cfg.macro_climate,
+                        &cfg.continental_rules,
+                    );
+                    h_row.push(col.height);
+                    t_row.push(col.temperature);
+                    m_row.push(col.moisture);
+                    v_row.push(col.vegetation);
+                    b_row.push(col.biome as u16);
+                    mat_row.push(col.material as u8);
+                    w_row.push(col.water_level);
+                }
             }
-        }
+            (h_row, t_row, m_row, v_row, b_row, mat_row, w_row)
+        })
+        .collect();
+
+    let total = width * depth;
+    let mut heights = Vec::with_capacity(total);
+    let mut temperatures = Vec::with_capacity(total);
+    let mut moistures = Vec::with_capacity(total);
+    let mut vegetation = Vec::with_capacity(total);
+    let mut biomes = Vec::with_capacity(total);
+    let mut materials = Vec::with_capacity(total);
+    let mut water_levels = Vec::with_capacity(total);
+
+    for (h, t, m, v, b, mat, w) in rows {
+        heights.extend_from_slice(&h);
+        temperatures.extend_from_slice(&t);
+        moistures.extend_from_slice(&m);
+        vegetation.extend_from_slice(&v);
+        biomes.extend_from_slice(&b);
+        materials.extend_from_slice(&mat);
+        water_levels.extend_from_slice(&w);
     }
 
     Ok(ViewportGridResponse {
@@ -656,6 +704,83 @@ pub fn query_viewport_grid(world: &mut WorldInstance, q: &ViewportQuery) -> Resu
         materials,
         water_levels,
     })
+}
+
+/// Encode `ViewportGridResponse` into a compact little-endian gzipped binary payload.
+pub fn encode_viewport_bin_gz(vp: &ViewportGridResponse) -> Result<Vec<u8>> {
+    let count = vp.width * vp.depth;
+    let mut raw = Vec::with_capacity(32 + count * 7);
+    for v in [
+        vp.origin_x,
+        vp.origin_z,
+        vp.step,
+        vp.width as i32,
+        vp.depth as i32,
+        vp.min_y,
+        vp.max_y,
+        vp.sea_level,
+    ] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    for &h in &vp.heights {
+        let q = (h * 16.0).round().clamp(-32768.0, 32767.0) as i16;
+        raw.extend_from_slice(&q.to_le_bytes());
+    }
+    for &t in &vp.temperatures {
+        let q = (t * 60.0).round().clamp(-127.0, 127.0) as i8;
+        raw.push(q as u8);
+    }
+    for &m in &vp.moistures {
+        let q = (m * 255.0).round().clamp(0.0, 255.0) as u8;
+        raw.push(q);
+    }
+    raw.extend_from_slice(&vp.vegetation);
+    for &b in &vp.biomes {
+        raw.push(b.min(255) as u8);
+    }
+    raw.extend_from_slice(&vp.materials);
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)?;
+    Ok(enc.finish()?)
+}
+
+/// Encode `OverviewResponse` into a compact little-endian gzipped binary payload.
+pub fn encode_overview_bin_gz(ov: &OverviewResponse) -> Result<Vec<u8>> {
+    let count = ov.grid_size * ov.grid_size;
+    let mut raw = Vec::with_capacity(16 + count * 6 + ov.edited_tiles.len() * 8);
+    for v in [
+        ov.size_blocks,
+        ov.grid_size as i32,
+        ov.sea_level,
+        ov.edited_tiles.len() as i32,
+    ] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    for &h in &ov.heights {
+        let q = (h * 16.0).round().clamp(-32768.0, 32767.0) as i16;
+        raw.extend_from_slice(&q.to_le_bytes());
+    }
+    for &t in &ov.temperatures {
+        let q = (t * 60.0).round().clamp(-127.0, 127.0) as i8;
+        raw.push(q as u8);
+    }
+    for &m in &ov.moistures {
+        let q = (m * 255.0).round().clamp(0.0, 255.0) as u8;
+        raw.push(q);
+    }
+    for &b in &ov.biomes {
+        raw.push(b.min(255) as u8);
+    }
+    raw.extend_from_slice(&ov.vegetation);
+    for &[tx, tz] in &ov.edited_tiles {
+        raw.extend_from_slice(&tx.to_le_bytes());
+        raw.extend_from_slice(&tz.to_le_bytes());
+    }
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)?;
+    Ok(enc.finish()?)
 }
 
 fn shape_bounds(shape: &SelectionShape) -> (i32, i32, i32, i32) {

@@ -8,6 +8,34 @@ export interface MacroClimateConfig {
   moisture_bias: number;
 }
 
+export type ContinentClimate =
+  | 'auto'
+  | 'temperate'
+  | 'frozen'
+  | 'desert'
+  | 'tropical'
+  | 'badlands'
+  | 'cherry_highlands';
+
+export interface ContinentRule {
+  id: string;
+  name: string;
+  center_x: number;
+  center_z: number;
+  size_blocks: number;
+  aspect_ratio: number;
+  rotation_deg: number;
+  coastline_roughness: number;
+  max_elevation: number;
+  climate: ContinentClimate;
+}
+
+export interface ContinentalRulesConfig {
+  enabled: boolean;
+  ocean_margin: number;
+  continents: ContinentRule[];
+}
+
 export interface WorldConfig {
   id: string;
   name: string;
@@ -17,6 +45,7 @@ export interface WorldConfig {
   max_y: number;
   sea_level: number;
   macro_climate: MacroClimateConfig;
+  continental_rules: ContinentalRulesConfig;
   edited_tiles_count: number;
 }
 
@@ -29,13 +58,13 @@ export interface ViewportGridResponse {
   min_y: number;
   max_y: number;
   sea_level: number;
-  heights: number[];
-  temperatures: number[];
-  moistures: number[];
-  vegetation: number[];
-  biomes: number[];
-  materials: number[];
-  water_levels: number[];
+  heights: Float32Array | number[];
+  temperatures: Float32Array | number[];
+  moistures: Float32Array | number[];
+  vegetation: Uint8Array | number[];
+  biomes: Uint16Array | Uint8Array | number[];
+  materials: Uint8Array | number[];
+  water_levels?: Float32Array | number[];
 }
 
 export interface OverviewResponse {
@@ -43,11 +72,11 @@ export interface OverviewResponse {
   grid_size: number;
   blocks_per_cell: number;
   sea_level: number;
-  heights: number[];
-  temperatures: number[];
-  moistures: number[];
-  biomes: number[];
-  vegetation: number[];
+  heights: Float32Array | number[];
+  temperatures: Float32Array | number[];
+  moistures: Float32Array | number[];
+  biomes: Uint16Array | Uint8Array | number[];
+  vegetation: Uint8Array | number[];
   edited_tiles: [number, number][];
 }
 
