@@ -128,17 +128,21 @@ pub fn voronoi2(x: f32, z: f32, seed: u64) -> f32 {
     ((f2 - f1) * 1.4 - 0.6).clamp(-1.0, 1.0)
 }
 
-/// Evaluate fractal noise stack according to `NoiseOpSpec`, returning world height delta/value.
+/// Evaluate organic fractal noise stack according to `NoiseOpSpec`, returning world height delta/value.
 pub fn sample_noise_spec(wx: f32, wz: f32, spec: &NoiseOpSpec) -> f32 {
     let scale = spec.scale.max(1.0);
     let mut sx = wx / scale;
     let mut sz = wz / scale;
 
     if spec.domain_warp > 0.0 {
-        let warp_x = simplex2(sx * 0.65 + 13.7, sz * 0.65 - 7.1, spec.seed ^ 0xA1B2C3);
-        let warp_z = simplex2(sx * 0.65 - 5.3, sz * 0.65 + 19.4, spec.seed ^ 0xD4E5F6);
-        sx += warp_x * (spec.domain_warp / scale);
-        sz += warp_z * (spec.domain_warp / scale);
+        // 2-stage FBM domain warp for meandering geological chains
+        let w1x = simplex2(sx * 0.55 + 13.7, sz * 0.55 - 7.1, spec.seed ^ 0xA1B2C3);
+        let w1z = simplex2(sx * 0.55 - 5.3, sz * 0.55 + 19.4, spec.seed ^ 0xD4E5F6);
+        let w2x = simplex2(sx * 1.35 + w1x * 0.6 + 3.1, sz * 1.35 + w1z * 0.6 - 9.4, spec.seed ^ 0x918273);
+        let w2z = simplex2(sx * 1.35 - w1z * 0.6 - 8.2, sz * 1.35 + w1x * 0.6 + 5.7, spec.seed ^ 0x645342);
+        let warp_amt = spec.domain_warp / scale;
+        sx += (w1x * 0.72 + w2x * 0.28) * warp_amt;
+        sz += (w1z * 0.72 + w2z * 0.28) * warp_amt;
     }
 
     let octaves = spec.octaves.clamp(1, 10);
@@ -146,6 +150,7 @@ pub fn sample_noise_spec(wx: f32, wz: f32, spec: &NoiseOpSpec) -> f32 {
     let mut amp = 1.0_f32;
     let mut sum = 0.0_f32;
     let mut norm = 0.0_f32;
+    let mut weight = 1.0_f32;
 
     for oct in 0..octaves {
         let oct_seed = spec.seed.wrapping_add((oct as u64).wrapping_mul(1013904223));
@@ -153,11 +158,33 @@ pub fn sample_noise_spec(wx: f32, wz: f32, spec: &NoiseOpSpec) -> f32 {
             NoiseType::Perlin => perlin2(sx * freq, sz * freq, oct_seed),
             NoiseType::Simplex => simplex2(sx * freq, sz * freq, oct_seed),
             NoiseType::Ridged => {
-                let n = 1.0 - simplex2(sx * freq, sz * freq, oct_seed).abs();
-                (n * n) * 2.0 - 1.0
+                // Musgrave Ridged Multifractal with octave weight feedback for wide smooth valleys & sharp ridges
+                let mut signal = 1.0 - simplex2(sx * freq, sz * freq, oct_seed).abs();
+                signal = signal * signal * weight;
+                weight = (signal * 1.9).clamp(0.18, 1.0);
+                signal * 1.85 - 0.55
             }
             NoiseType::Billow => simplex2(sx * freq, sz * freq, oct_seed).abs() * 2.0 - 1.0,
             NoiseType::Voronoi => voronoi2(sx * freq, sz * freq, oct_seed),
+            NoiseType::Swiss => {
+                // Slope-attenuated rolling hills & velvety ridges
+                let base = simplex2(sx * freq, sz * freq, oct_seed);
+                let ridge = 1.0 - base.abs();
+                let damped = (ridge * ridge) * weight + base * 0.32;
+                weight = (0.35 + ridge * 0.65).clamp(0.25, 1.0);
+                (damped * 1.45 - 0.45).clamp(-1.0, 1.0)
+            }
+            NoiseType::Terrace => {
+                // Softstep geological strata blended with organic FBM
+                let base = simplex2(sx * freq, sz * freq, oct_seed) * 0.5 + 0.5;
+                let steps = 5.0_f32;
+                let scaled = base * steps;
+                let fl = scaled.floor();
+                let frac = scaled - fl;
+                let smooth_frac = frac * frac * (3.0 - 2.0 * frac);
+                let stepped = (fl + smooth_frac) / steps;
+                (stepped * 2.0 - 1.0) * 0.85 + (base * 2.0 - 1.0) * 0.15
+            }
         };
         sum += raw * amp;
         norm += amp;

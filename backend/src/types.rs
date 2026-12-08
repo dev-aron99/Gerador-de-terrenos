@@ -422,6 +422,8 @@ pub enum NoiseType {
     Ridged,
     Billow,
     Voronoi,
+    Swiss,
+    Terrace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +483,12 @@ pub struct AreaOperationRequest {
     /// Raio de suavização / harmonização das bordas com o território ao redor (em blocos)
     pub edge_smooth_radius: f32,
     pub edge_smooth_iterations: u8,
+    /// Distorção orgânica da borda da seleção (0.0 a 1.0)
+    #[serde(default)]
+    pub organic_edge_noise: Option<f32>,
+    /// Passadas de erosão térmica pós-ruído (0 a 12)
+    #[serde(default)]
+    pub erosion_passes: Option<u8>,
     /// Opcional: clima, bioma e vegetação dentro da seleção
     pub climate: Option<ClimateOverrideSpec>,
 }

@@ -937,7 +937,13 @@ pub fn apply_area_operation(
 ) -> Result<usize> {
     let (bx0, bz0, bx1, bz1) = shape_bounds(&op.selection.shape);
     let feather = op.edge_smooth_radius.clamp(0.0, 256.0);
-    let pad = feather.ceil() as i32 + 4;
+    let organic_edge = op.organic_edge_noise.unwrap_or(0.45).clamp(0.0, 1.0);
+    let extra_warp_pad = if organic_edge > 0.01 && feather > 1.0 {
+        (feather * organic_edge * 0.9).ceil() as i32
+    } else {
+        0
+    };
+    let pad = feather.ceil() as i32 + extra_warp_pad + 4;
 
     let min_x = bx0 - pad;
     let min_z = bz0 - pad;
@@ -1003,15 +1009,33 @@ pub fn apply_area_operation(
         }
     }
 
-    // Build exact boolean selection mask (shape + optional height/slope filters)
+    // Build boolean selection mask with optional organic boundary distortion + height/slope filters
     let mut inside_mask = vec![false; total];
     let mut outside_mask = vec![false; total];
+    let edge_warp_scale = (feather * 1.6).max(24.0);
+    let edge_warp_amp = (feather * organic_edge * 0.85) as f64;
+    let warp_seed = world.config.seed ^ 0xE57A;
     for gz in 0..d {
         let wz = (min_z + gz as i32) as f64;
         for gx in 0..w {
             let wx = (min_x + gx as i32) as f64;
             let idx = gz * w + gx;
-            let mut sel = point_in_shape(wx, wz, &op.selection.shape);
+            let (test_x, test_z) = if edge_warp_amp > 0.5 {
+                let fx = wx as f32 / edge_warp_scale;
+                let fz = wz as f32 / edge_warp_scale;
+                let dx = (crate::noise::simplex2(fx, fz, warp_seed)
+                    + crate::noise::simplex2(fx * 2.2 + 7.3, fz * 2.2 - 4.1, warp_seed ^ 0x13) * 0.45)
+                    as f64
+                    * edge_warp_amp;
+                let dz = (crate::noise::simplex2(fx + 19.7, fz - 11.3, warp_seed ^ 0x29)
+                    + crate::noise::simplex2(fx * 2.2 - 5.9, fz * 2.2 + 8.4, warp_seed ^ 0x47) * 0.45)
+                    as f64
+                    * edge_warp_amp;
+                (wx + dx, wz + dz)
+            } else {
+                (wx, wz)
+            };
+            let mut sel = point_in_shape(test_x, test_z, &op.selection.shape);
             if sel {
                 let h = orig_h[idx];
                 if let Some(hmin) = op.selection.filter_min_height {
@@ -1114,6 +1138,60 @@ pub fn apply_area_operation(
 
             h = h.clamp(world_min_y, world_max_y);
             cur_h[idx] = lerp(orig_h[idx], h, inner_weight);
+        }
+    }
+
+    // Step 1.5: Post-noise thermal talus erosion inside selection for natural foothills & valleys
+    let erosion_passes = op.erosion_passes.unwrap_or(3).min(12);
+    if erosion_passes > 0 {
+        let talus = 1.15_f32;
+        let mut delta = vec![0.0_f32; total];
+        for _ in 0..erosion_passes {
+            delta.fill(0.0);
+            for gz in 1..(d - 1) {
+                for gx in 1..(w - 1) {
+                    let idx = gz * w + gx;
+                    if !inside_mask[idx] {
+                        continue;
+                    }
+                    let h = cur_h[idx];
+                    let n_idxs = [idx - 1, idx + 1, idx - w, idx + w];
+                    let mut total_excess = 0.0_f32;
+                    let mut diffs = [0.0_f32; 4];
+                    for (k, &ni) in n_idxs.iter().enumerate() {
+                        let diff = h - cur_h[ni];
+                        if diff > talus {
+                            let ex = diff - talus;
+                            diffs[k] = ex;
+                            total_excess += ex;
+                        }
+                    }
+                    if total_excess > 0.0 {
+                        let max_diff = diffs.iter().copied().fold(0.0_f32, f32::max);
+                        let transfer = (max_diff * 0.28).min(total_excess * 0.45);
+                        delta[idx] -= transfer;
+                        for (k, &ni) in n_idxs.iter().enumerate() {
+                            if diffs[k] > 0.0 {
+                                delta[ni] += transfer * (diffs[k] / total_excess);
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..total {
+                if delta[i] != 0.0 {
+                    let mut nh = cur_h[i] + delta[i];
+                    if inside_mask[i] {
+                        if let Some(max_h) = op.max_solid_height {
+                            nh = nh.min(max_h);
+                        }
+                        if let Some(min_h) = op.min_solid_height {
+                            nh = nh.max(min_h);
+                        }
+                    }
+                    cur_h[i] = nh.clamp(world_min_y, world_max_y);
+                }
+            }
         }
     }
 
@@ -1243,7 +1321,9 @@ pub fn apply_area_operation(
                 let hz0 = if gz > 0 { cur_h[idx - w] } else { h };
                 let hz1 = if gz + 1 < d { cur_h[idx + w] } else { h };
                 let slope = ((hx1 - hx0) * 0.5).hypot((hz1 - hz0) * 0.5);
-                if slope > 1.35 && h > sea + 2.0 {
+                if h > sea + 95.0 && cur_t[idx] < 0.25 {
+                    cur_mat[idx] = MaterialId::SnowBlock as u8;
+                } else if slope > 1.25 && h > sea + 2.0 {
                     cur_mat[idx] = MaterialId::Stone as u8;
                 } else if h < sea - 1.0 {
                     cur_mat[idx] = MaterialId::Sand as u8;

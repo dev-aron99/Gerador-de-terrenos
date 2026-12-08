@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AreaOperationRequest,
   BIOMES,
@@ -19,10 +19,31 @@ interface AreaOpPanelProps {
   maxHeightPreview: number | null;
   setMaxHeightPreview: (h: number | null) => void;
   busy: boolean;
+  applyTrigger?: number;
   onApplyAreaOp: (req: AreaOperationRequest) => Promise<void>;
   worldMaxY: number;
   worldMinY: number;
 }
+
+const ORGANIC_PRESETS: {
+  id: string;
+  label: string;
+  noiseType: NoiseType;
+  scale: number;
+  octaves: number;
+  amp: number;
+  warp: number;
+  blend: BlendMode;
+  organicEdge: number;
+  erosion: number;
+  smoothRad: number;
+}[] = [
+  { id: 'alpina', label: 'Alpina', noiseType: 'ridged', scale: 120, octaves: 6, amp: 65, warp: 42, blend: 'add', organicEdge: 0.55, erosion: 4, smoothRad: 32 },
+  { id: 'colinas', label: 'Colinas', noiseType: 'swiss', scale: 110, octaves: 5, amp: 38, warp: 30, blend: 'add', organicEdge: 0.6, erosion: 3, smoothRad: 36 },
+  { id: 'canions', label: 'Cânions', noiseType: 'terrace', scale: 95, octaves: 4, amp: 48, warp: 26, blend: 'add', organicEdge: 0.45, erosion: 2, smoothRad: 24 },
+  { id: 'dunas', label: 'Dunas', noiseType: 'billow', scale: 75, octaves: 3, amp: 24, warp: 40, blend: 'add', organicEdge: 0.7, erosion: 2, smoothRad: 40 },
+  { id: 'vulcao', label: 'Vulcânica', noiseType: 'voronoi', scale: 85, octaves: 5, amp: 70, warp: 22, blend: 'add', organicEdge: 0.4, erosion: 5, smoothRad: 28 },
+];
 
 export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
   editorMode,
@@ -32,6 +53,7 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
   maxHeightPreview,
   setMaxHeightPreview,
   busy,
+  applyTrigger = 0,
   onApplyAreaOp,
   worldMaxY,
   worldMinY,
@@ -58,9 +80,11 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
   const [noiseWarp, setNoiseWarp] = useState(28);
   const [blendMode, setBlendMode] = useState<BlendMode>('add');
 
-  // Edge smoothing / border harmonization
+  // Edge smoothing / border harmonization & organic erosion
   const [edgeSmoothRadius, setEdgeSmoothRadius] = useState(28);
   const [edgeSmoothIterations, setEdgeSmoothIterations] = useState(6);
+  const [organicEdgeNoise, setOrganicEdgeNoise] = useState(0.45);
+  const [erosionPasses, setErosionPasses] = useState(3);
 
   // Climate / Biome / Vegetation override
   const [enableClimate, setEnableClimate] = useState(false);
@@ -100,6 +124,8 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
         : null,
       edge_smooth_radius: edgeSmoothRadius,
       edge_smooth_iterations: edgeSmoothIterations,
+      organic_edge_noise: organicEdgeNoise,
+      erosion_passes: erosionPasses,
       climate: enableClimate
         ? {
             temperature: temp,
@@ -112,6 +138,27 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
         : null,
     };
     await onApplyAreaOp(req);
+  };
+
+  const applyRef = useRef(handleApply);
+  applyRef.current = handleApply;
+  useEffect(() => {
+    if (applyTrigger > 0 && selection && !busy) {
+      applyRef.current();
+    }
+  }, [applyTrigger]);
+
+  const applyPreset = (p: (typeof ORGANIC_PRESETS)[number]) => {
+    setEnableNoise(true);
+    setNoiseType(p.noiseType);
+    setNoiseScale(p.scale);
+    setNoiseOctaves(p.octaves);
+    setNoiseAmp(p.amp);
+    setNoiseWarp(p.warp);
+    setBlendMode(p.blend);
+    setOrganicEdgeNoise(p.organicEdge);
+    setErosionPasses(p.erosion);
+    setEdgeSmoothRadius(p.smoothRad);
   };
 
   const describeSelection = () => {
@@ -157,7 +204,7 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
                 : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            Retângulo
+            Retâng. <kbd className="ml-0.5 text-[9px] opacity-70">R</kbd>
           </button>
           <button
             onClick={() => setEditorMode('select_circle')}
@@ -167,7 +214,7 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
                 : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            Círculo
+            Círculo <kbd className="ml-0.5 text-[9px] opacity-70">C</kbd>
           </button>
           <button
             onClick={() => setEditorMode('select_polygon')}
@@ -177,7 +224,7 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
                 : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            Polígono
+            Políg. <kbd className="ml-0.5 text-[9px] opacity-70">P</kbd>
           </button>
         </div>
 
@@ -322,6 +369,18 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
 
         {enableNoise && (
           <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap gap-1">
+              {ORGANIC_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p)}
+                  className="px-2 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/30 border border-violet-500/40 text-[10px] text-violet-200 transition"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <label className="flex flex-col gap-1">
                 <span className="text-slate-400">Algoritmo</span>
@@ -331,10 +390,12 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
                   className="rounded bg-slate-950 border border-slate-700 px-2 py-1 text-slate-200"
                 >
                   <option value="ridged">Ridged (Cordilheiras)</option>
+                  <option value="swiss">Swiss (Colinas Orgânicas)</option>
+                  <option value="terrace">Terrace (Platôs/Cânions)</option>
                   <option value="simplex">Simplex (Orgânico)</option>
                   <option value="perlin">Perlin Clássico</option>
-                  <option value="billow">Billow (Colinas)</option>
-                  <option value="voronoi">Voronoi (Células/Cânions)</option>
+                  <option value="billow">Billow (Ondulado)</option>
+                  <option value="voronoi">Voronoi (Células)</option>
                 </select>
               </label>
 
@@ -443,6 +504,29 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
             className="w-28 accent-emerald-400"
           />
         </label>
+        <label className="flex items-center justify-between gap-2">
+          <span className="text-slate-300">Borda Orgânica ({Math.round(organicEdgeNoise * 100)}%)</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={organicEdgeNoise}
+            onChange={(e) => setOrganicEdgeNoise(Number(e.target.value))}
+            className="w-28 accent-emerald-400"
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2">
+          <span className="text-slate-300">Erosão Natural ({erosionPasses}×)</span>
+          <input
+            type="range"
+            min={0}
+            max={8}
+            value={erosionPasses}
+            onChange={(e) => setErosionPasses(Number(e.target.value))}
+            className="w-28 accent-emerald-400"
+          />
+        </label>
       </div>
 
       {/* 5. Optional Climate / Vegetation Override */}
@@ -537,7 +621,7 @@ export const AreaOpPanel: React.FC<AreaOpPanelProps> = ({
         onClick={handleApply}
         className="w-full py-2.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold shadow-lg shadow-cyan-950/50 transition"
       >
-        {busy ? 'Processando Terreno...' : 'Aplicar na Área Selecionada'}
+        {busy ? 'Processando Terreno...' : 'Aplicar na Área Selecionada (Enter)'}
       </button>
     </div>
   );

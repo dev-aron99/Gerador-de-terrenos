@@ -92,7 +92,7 @@ export interface SelectionMaskSpec {
   filter_max_slope?: number | null;
 }
 
-export type NoiseType = 'perlin' | 'simplex' | 'ridged' | 'billow' | 'voronoi';
+export type NoiseType = 'perlin' | 'simplex' | 'ridged' | 'billow' | 'voronoi' | 'swiss' | 'terrace';
 export type BlendMode = 'add' | 'replace' | 'max' | 'min' | 'multiply';
 export type HeightClampMode = 'hard' | 'soft_knee' | 'fit_below_max';
 
@@ -128,6 +128,8 @@ export interface AreaOperationRequest {
   noise?: NoiseOpSpec | null;
   edge_smooth_radius: number;
   edge_smooth_iterations: number;
+  organic_edge_noise?: number;
+  erosion_passes?: number;
   climate?: ClimateOverrideSpec | null;
 }
 
@@ -176,6 +178,7 @@ export interface ExportJobStatus {
 
 export type ViewLayer = 'biome' | 'elevation' | 'temperature' | 'moisture' | 'vegetation' | 'slope';
 export type EditorMode = 'navigate' | 'brush' | 'select_rect' | 'select_circle' | 'select_polygon';
+export type MainViewMode = 'local_3d' | 'world_3d' | 'world_2d';
 
 export interface BiomeMeta {
   id: number;

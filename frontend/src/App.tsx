@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { AreaOpPanel } from './components/AreaOpPanel';
 import { BrushPanel } from './components/BrushPanel';
 import { ContinentsPanel } from './components/ContinentsPanel';
 import { ExportModal } from './components/ExportModal';
 import { NewWorldModal } from './components/NewWorldModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { Viewport3D } from './components/Viewport3D';
+import { WorldMap2D } from './components/WorldMap2D';
 import { WorldMinimap } from './components/WorldMinimap';
 import {
   AreaOperationRequest,
@@ -14,6 +16,7 @@ import {
   ContinentalRulesConfig,
   EditorMode,
   FalloffCurve,
+  MainViewMode,
   NoiseType,
   OverviewResponse,
   SelectionShape,
@@ -24,7 +27,12 @@ import {
 import {
   Compass,
   Download,
+  Globe,
+  Grid,
+  HelpCircle,
   Layers,
+  Map as MapIcon,
+  Mountain,
   MousePointer,
   Paintbrush,
   Plus,
@@ -46,8 +54,14 @@ export default function App() {
   const [lodStep, setLodStep] = useState(2);
   const [viewportLoading, setViewportLoading] = useState(false);
 
+  const [mainView, setMainView] = useState<MainViewMode>('local_3d');
+  const [worldVerticalScale, setWorldVerticalScale] = useState(14);
   const [viewLayer, setViewLayer] = useState<ViewLayer>('biome');
   const [showVegetation, setShowVegetation] = useState(true);
+  const [showWireframe, setShowWireframe] = useState(false);
+  const [spacePanning, setSpacePanning] = useState(false);
+  const [focusTrigger, setFocusTrigger] = useState(0);
+  const [applyTrigger, setApplyTrigger] = useState(0);
   const [editorMode, setEditorMode] = useState<EditorMode>('select_rect');
   const [activeTab, setActiveTab] = useState<'area' | 'brush' | 'continents'>('area');
 
@@ -83,6 +97,7 @@ export default function App() {
   // Modals & Status
   const [showExport, setShowExport] = useState(false);
   const [showNewWorld, setShowNewWorld] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('Pronto');
   const [cursorInfo, setCursorInfo] = useState<{ x: number; y: number; z: number; biome: string } | null>(null);
@@ -90,7 +105,7 @@ export default function App() {
   const refreshWorldData = useCallback(
     async (worldId: string, cx = centerX, cz = centerZ, rad = viewportRadius, step = lodStep) => {
       const [ov, vp] = await Promise.all([
-        api.getOverview(worldId, 240),
+        api.getOverview(worldId, 360),
         api.getViewport(worldId, cx, cz, rad, step),
       ]);
       setOverview(ov);
@@ -98,6 +113,28 @@ export default function App() {
     },
     [centerX, centerZ, viewportRadius, lodStep]
   );
+
+  // Full 50k x 50k 3D grid derived directly from cached overview
+  const world3dGrid = useMemo<ViewportGridResponse | null>(() => {
+    if (!overview || !activeWorld) return null;
+    const half = overview.size_blocks * 0.5;
+    return {
+      origin_x: Math.round(-half),
+      origin_z: Math.round(-half),
+      step: overview.blocks_per_cell,
+      width: overview.grid_size,
+      depth: overview.grid_size,
+      min_y: activeWorld.min_y,
+      max_y: activeWorld.max_y,
+      sea_level: overview.sea_level,
+      heights: overview.heights,
+      temperatures: overview.temperatures,
+      moistures: overview.moistures,
+      vegetation: overview.vegetation,
+      biomes: overview.biomes,
+      materials: overview.vegetation,
+    };
+  }, [overview, activeWorld]);
 
   // Initial load
   useEffect(() => {
@@ -272,6 +309,108 @@ export default function App() {
     }
   };
 
+  const handleDiveToLocal = useCallback(
+    (wx: number, wz: number) => {
+      setMainView('local_3d');
+      loadViewport(wx, wz);
+      setStatusMsg(`Focado em 3D Local em (${wx}, ${wz}).`);
+    },
+    [loadViewport]
+  );
+
+  // Global Keyboard Shortcuts (tools, layers, Space+drag pan, brush size, undo/redo, full-map toggle)
+  useEffect(() => {
+    const layers: ViewLayer[] = ['biome', 'elevation', 'temperature', 'moisture', 'vegetation', 'slope'];
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+      if (e.key === 'Escape') {
+        if (inInput) (document.activeElement as HTMLElement)?.blur();
+        setSelection(null);
+        setPickingContinentId(null);
+        setShowShortcuts(false);
+        return;
+      }
+
+      if (inInput) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setSpacePanning(true);
+        return;
+      }
+
+      const k = e.key.toLowerCase();
+      if (k >= '1' && k <= '6') {
+        setViewLayer(layers[Number(k) - 1]);
+      } else if (k === 'v') {
+        setEditorMode('navigate');
+      } else if (k === 'r') {
+        setActiveTab('area');
+        setEditorMode('select_rect');
+      } else if (k === 'c') {
+        setActiveTab('area');
+        setEditorMode('select_circle');
+      } else if (k === 'p') {
+        setActiveTab('area');
+        setEditorMode('select_polygon');
+      } else if (k === 'b') {
+        setActiveTab('brush');
+        setEditorMode('brush');
+      } else if (k === 'k') {
+        setActiveTab('continents');
+      } else if (k === '[') {
+        setBrushRadius((r) => Math.max(4, r - 4));
+      } else if (k === ']') {
+        setBrushRadius((r) => Math.min(256, r + 4));
+      } else if (k === 'f') {
+        setFocusTrigger((n) => n + 1);
+      } else if (k === 'g') {
+        setShowWireframe((v) => !v);
+      } else if (k === 't') {
+        setShowVegetation((v) => !v);
+      } else if (k === 'h' || e.key === '?') {
+        setShowShortcuts((v) => !v);
+      } else if (k === 'm' || e.key === 'Tab') {
+        e.preventDefault();
+        setMainView((prev) =>
+          prev === 'local_3d' ? 'world_3d' : prev === 'world_3d' ? 'world_2d' : 'local_3d'
+        );
+      } else if (e.key === 'Enter' && activeTab === 'area' && selection && !busy) {
+        setApplyTrigger((n) => n + 1);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpacePanning(false);
+      }
+    };
+    const onBlur = () => setSpacePanning(false);
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [activeTab, selection, busy, activeWorld]);
+
   const handleCreateWorld = async (payload: {
     name: string;
     seed: number;
@@ -332,58 +471,100 @@ export default function App() {
           </button>
         </div>
 
-        {/* Center Mode Switcher */}
-        <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-xs">
-          <button
-            onClick={() => setEditorMode('navigate')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded ${
-              editorMode === 'navigate'
-                ? 'bg-slate-700 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <MousePointer className="w-3.5 h-3.5" /> Câmera
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('area');
-              if (!editorMode.startsWith('select_')) setEditorMode('select_rect');
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded ${
-              editorMode.startsWith('select_')
-                ? 'bg-cyan-600 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Scissors className="w-3.5 h-3.5" /> Seleção & Ruído
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('brush');
-              setEditorMode('brush');
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded ${
-              editorMode === 'brush'
-                ? 'bg-sky-600 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Paintbrush className="w-3.5 h-3.5" /> Pincel 3D
-          </button>
+        {/* Main View + Tool Switcher */}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5 bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px]">
+            <button
+              onClick={() => setMainView('local_3d')}
+              className={`flex items-center gap-1 px-2 py-1 rounded transition ${
+                mainView === 'local_3d'
+                  ? 'bg-emerald-600 text-white font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Mountain className="w-3.5 h-3.5" /> 3D Local
+            </button>
+            <button
+              onClick={() => setMainView('world_3d')}
+              className={`flex items-center gap-1 px-2 py-1 rounded transition ${
+                mainView === 'world_3d'
+                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5" /> Mapa 3D (50k)
+            </button>
+            <button
+              onClick={() => setMainView('world_2d')}
+              className={`flex items-center gap-1 px-2 py-1 rounded transition ${
+                mainView === 'world_2d'
+                  ? 'bg-cyan-500 text-slate-950 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <MapIcon className="w-3.5 h-3.5" /> Mapa 2D (50k) <kbd className="text-[9px] opacity-70">M</kbd>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-xs">
+            <button
+              onClick={() => setEditorMode('navigate')}
+              className={`flex items-center gap-1 px-2 py-1 rounded ${
+                editorMode === 'navigate'
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <MousePointer className="w-3.5 h-3.5" /> Câmera <kbd className="text-[9px] opacity-60">V</kbd>
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('area');
+                if (!editorMode.startsWith('select_')) setEditorMode('select_rect');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded ${
+                editorMode.startsWith('select_')
+                  ? 'bg-cyan-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" /> Seleção <kbd className="text-[9px] opacity-60">R</kbd>
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('brush');
+                setEditorMode('brush');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded ${
+                editorMode === 'brush'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Paintbrush className="w-3.5 h-3.5" /> Pincel <kbd className="text-[9px] opacity-60">B</kbd>
+            </button>
+          </div>
         </div>
 
         {/* Right Actions */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setShowShortcuts(true)}
+            title="Guia e Atalhos (H)"
+            className="flex items-center gap-1 px-2 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-cyan-300"
+          >
+            <HelpCircle className="w-3.5 h-3.5" /> Atalhos
+          </button>
           <button
             onClick={handleUndo}
-            title="Desfazer"
+            title="Desfazer (Ctrl+Z)"
             className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
           >
             <Undo2 className="w-4 h-4" />
           </button>
           <button
             onClick={handleRedo}
-            title="Refazer"
+            title="Refazer (Ctrl+Y)"
             className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
           >
             <Redo2 className="w-4 h-4" />
@@ -393,7 +574,7 @@ export default function App() {
             disabled={!activeWorld}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
           >
-            <Download className="w-3.5 h-3.5" /> Exportar .mca (.zip)
+            <Download className="w-3.5 h-3.5" /> Exportar .mca
           </button>
         </div>
       </header>
@@ -440,17 +621,18 @@ export default function App() {
                   ['vegetation', 'Vegetação'],
                   ['slope', 'Inclinação'],
                 ] as [ViewLayer, string][]
-              ).map(([id, label]) => (
+              ).map(([id, label], idx) => (
                 <button
                   key={id}
                   onClick={() => setViewLayer(id)}
-                  className={`px-2 py-1 rounded border text-[11px] transition ${
+                  className={`flex items-center justify-between px-2 py-1 rounded border text-[11px] transition ${
                     viewLayer === id
                       ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
                       : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
                   }`}
                 >
-                  {label}
+                  <span>{label}</span>
+                  <kbd className="text-[9px] opacity-60">{idx + 1}</kbd>
                 </button>
               ))}
             </div>
@@ -461,7 +643,16 @@ export default function App() {
                 onChange={(e) => setShowVegetation(e.target.checked)}
                 className="accent-emerald-400"
               />
-              <Trees className="w-3.5 h-3.5 text-emerald-400" /> Prévia 3D de Árvores
+              <Trees className="w-3.5 h-3.5 text-emerald-400" /> Árvores 3D <kbd className="ml-auto text-[9px] opacity-60">T</kbd>
+            </label>
+            <label className="flex items-center gap-2 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={showWireframe}
+                onChange={(e) => setShowWireframe(e.target.checked)}
+                className="accent-cyan-400"
+              />
+              <Grid className="w-3.5 h-3.5 text-cyan-400" /> Grade Wireframe <kbd className="ml-auto text-[9px] opacity-60">G</kbd>
             </label>
           </div>
 
@@ -529,28 +720,88 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Center 3D WebGL Viewport */}
+        {/* Center Main Canvas: Local 3D, Full 50k 3D, or Full 50k 2D */}
         <main className="flex-1 relative min-w-0">
-          {viewportLoading && (
+          {viewportLoading && mainView === 'local_3d' && (
             <div className="pointer-events-none absolute top-3 right-3 z-20 rounded bg-slate-900/90 border border-cyan-500/50 px-2.5 py-1 text-xs text-cyan-300 backdrop-blur">
               Atualizando 3D...
             </div>
           )}
-          <Viewport3D
-            grid={grid}
-            viewLayer={viewLayer}
-            editorMode={editorMode}
-            brushRadius={brushRadius}
-            selection={selection}
-            maxHeightPreview={maxHeightPreview}
-            showVegetation={showVegetation}
-            onSelectionChange={setSelection}
-            onBrushStroke={handleBrushStroke}
-            onCursorMove={(x, y, z, bId) => {
-              const b = BIOMES[bId]?.label ?? 'Desconhecido';
-              setCursorInfo({ x: Math.round(x), y: Math.round(y), z: Math.round(z), biome: b });
-            }}
-          />
+
+          {mainView === 'world_3d' && (
+            <div className="absolute top-3 right-3 z-20 flex items-center gap-2 rounded-lg bg-slate-900/90 border border-amber-500/40 px-3 py-1.5 text-xs backdrop-blur">
+              <span className="text-amber-300 font-medium">Relevo 50k: {worldVerticalScale}×</span>
+              <input
+                type="range"
+                min={2}
+                max={30}
+                value={worldVerticalScale}
+                onChange={(e) => setWorldVerticalScale(Number(e.target.value))}
+                className="w-24 accent-amber-400"
+              />
+              <button
+                onClick={() => setMainView('local_3d')}
+                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium"
+              >
+                Voltar p/ 3D Local
+              </button>
+            </div>
+          )}
+
+          {mainView === 'world_2d' ? (
+            <WorldMap2D
+              overview={overview}
+              viewLayer={viewLayer}
+              editorMode={editorMode}
+              spacePanning={spacePanning}
+              cameraCenterX={centerX}
+              cameraCenterZ={centerZ}
+              viewportRadius={viewportRadius}
+              selection={selection}
+              continents={draftRules.continents}
+              continentsEnabled={draftRules.enabled}
+              selectedContinentId={selectedContinentId}
+              activeTab={activeTab}
+              onSelectionChange={setSelection}
+              onMoveContinent={(id, wx, wz) => {
+                setDraftRules((prev) => ({
+                  ...prev,
+                  continents: prev.continents.map((c) =>
+                    c.id === id ? { ...c, center_x: wx, center_z: wz } : c
+                  ),
+                }));
+                setStatusMsg(`Continente em (${wx}, ${wz}). Clique em "Aplicar Regras Continentais".`);
+              }}
+              onSelectContinent={(id) => setSelectedContinentId(id)}
+              onDiveToLocal={handleDiveToLocal}
+              onCursorMove={(x, y, z, bId) => {
+                const b = BIOMES[bId]?.label ?? 'Desconhecido';
+                setCursorInfo({ x: Math.round(x), y: Math.round(y), z: Math.round(z), biome: b });
+              }}
+            />
+          ) : (
+            <Viewport3D
+              grid={mainView === 'world_3d' ? world3dGrid : grid}
+              viewLayer={viewLayer}
+              editorMode={editorMode}
+              brushRadius={brushRadius}
+              selection={selection}
+              maxHeightPreview={mainView === 'local_3d' ? maxHeightPreview : null}
+              showVegetation={mainView === 'local_3d' && showVegetation}
+              verticalScale={mainView === 'world_3d' ? worldVerticalScale : 1.0}
+              showWireframe={showWireframe}
+              isWorldView={mainView === 'world_3d'}
+              spacePanning={spacePanning}
+              focusTrigger={focusTrigger}
+              onDiveToLocal={handleDiveToLocal}
+              onSelectionChange={setSelection}
+              onBrushStroke={handleBrushStroke}
+              onCursorMove={(x, y, z, bId) => {
+                const b = BIOMES[bId]?.label ?? 'Desconhecido';
+                setCursorInfo({ x: Math.round(x), y: Math.round(y), z: Math.round(z), biome: b });
+              }}
+            />
+          )}
         </main>
 
         {/* Right Inspector: Area Operations, Brushes & Continental Rules */}
@@ -607,6 +858,7 @@ export default function App() {
                 maxHeightPreview={maxHeightPreview}
                 setMaxHeightPreview={setMaxHeightPreview}
                 busy={busy}
+                applyTrigger={applyTrigger}
                 onApplyAreaOp={handleApplyAreaOp}
                 worldMinY={activeWorld?.min_y ?? -64}
                 worldMaxY={activeWorld?.max_y ?? 384}
@@ -679,6 +931,8 @@ export default function App() {
           onCreate={handleCreateWorld}
         />
       )}
+
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
     </div>
   );
 }

@@ -17,6 +17,12 @@ interface Viewport3DProps {
   selection: SelectionShape | null;
   maxHeightPreview: number | null;
   showVegetation: boolean;
+  verticalScale?: number;
+  showWireframe?: boolean;
+  isWorldView?: boolean;
+  spacePanning?: boolean;
+  focusTrigger?: number;
+  onDiveToLocal?: (wx: number, wz: number) => void;
   onSelectionChange: (shape: SelectionShape) => void;
   onBrushStroke: (wx: number, wz: number, targetHeight: number) => void;
   onCursorMove?: (wx: number, wy: number, wz: number, biomeId: number) => void;
@@ -68,6 +74,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   selection,
   maxHeightPreview,
   showVegetation,
+  verticalScale = 1.0,
+  showWireframe = false,
+  isWorldView = false,
+  spacePanning = false,
+  focusTrigger = 0,
+  onDiveToLocal,
   onSelectionChange,
   onBrushStroke,
   onCursorMove,
@@ -93,6 +105,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     editorMode,
     brushRadius,
     selection,
+    verticalScale,
+    isWorldView,
+    spacePanning,
+    onDiveToLocal,
     onSelectionChange,
     onBrushStroke,
     onCursorMove,
@@ -101,6 +117,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     editorMode,
     brushRadius,
     selection,
+    verticalScale,
+    isWorldView,
+    spacePanning,
+    onDiveToLocal,
     onSelectionChange,
     onBrushStroke,
     onCursorMove,
@@ -112,13 +132,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const strokeTargetHeightRef = useRef<number | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; z: number } | null>(null);
 
-  // Sample terrain height cleanly from current grid
+  // Sample terrain render Y cleanly from current grid (accounting for verticalScale)
   const sampleHeightAt = (wx: number, wz: number): number => {
     const g = gridRef.current;
     if (!g) return 64;
     const gx = Math.max(0, Math.min(g.width - 1, Math.round((wx - g.origin_x) / g.step)));
     const gz = Math.max(0, Math.min(g.depth - 1, Math.round((wz - g.origin_z) / g.step)));
-    return g.heights[gz * g.width + gx] ?? g.sea_level;
+    const rawH = g.heights[gz * g.width + gx] ?? g.sea_level;
+    return g.sea_level + (rawH - g.sea_level) * propsRef.current.verticalScale;
   };
 
   // Initialize Three.js scene once
@@ -226,7 +247,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       const mode = propsRef.current.editorMode;
       if (brushRingRef.current) {
-        if (mode === 'brush') {
+        if (mode === 'brush' && !propsRef.current.isWorldView && !propsRef.current.spacePanning) {
           brushRingRef.current.visible = true;
           const r = propsRef.current.brushRadius;
           const posAttr = brushRingRef.current.geometry.getAttribute('position') as THREE.BufferAttribute;
@@ -243,7 +264,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         }
       }
 
-      if (isPaintingRef.current && mode === 'brush') {
+      if (isPaintingRef.current && mode === 'brush' && !propsRef.current.spacePanning && !propsRef.current.isWorldView) {
         const now = performance.now();
         if (now - lastStrokeTimeRef.current > 85) {
           lastStrokeTimeRef.current = now;
@@ -252,7 +273,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         }
       }
 
-      if (dragStartRef.current && (mode === 'select_rect' || mode === 'select_circle')) {
+      if (dragStartRef.current && (mode === 'select_rect' || mode === 'select_circle') && !propsRef.current.spacePanning) {
         const [sx, sz] = dragStartRef.current;
         if (mode === 'select_rect') {
           propsRef.current.onSelectionChange({
@@ -275,9 +296,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
 
     const onPointerDown = (ev: PointerEvent) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || propsRef.current.spacePanning) return;
       const mode = propsRef.current.editorMode;
       if (mode === 'navigate') return;
+      if (propsRef.current.isWorldView && mode === 'brush') return;
 
       const pt = hitTerrain(ev);
       if (!pt) return;
@@ -298,6 +320,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
     };
 
+    const onDblClick = (ev: MouseEvent) => {
+      if (!propsRef.current.isWorldView || !propsRef.current.onDiveToLocal) return;
+      const pt = hitTerrain(ev as unknown as PointerEvent);
+      if (pt) {
+        propsRef.current.onDiveToLocal(Math.round(pt.x), Math.round(pt.z));
+      }
+    };
+
     const onPointerUp = () => {
       isPaintingRef.current = false;
       dragStartRef.current = null;
@@ -306,11 +336,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('dblclick', onDblClick);
     window.addEventListener('pointerup', onPointerUp);
 
     // WASD flying navigation
     const keysDown = new Set<string>();
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (
         document.activeElement?.tagName === 'INPUT' ||
         document.activeElement?.tagName === 'TEXTAREA' ||
@@ -323,8 +355,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const onKeyUp = (e: KeyboardEvent) => {
       keysDown.delete(e.key.toLowerCase());
     };
+    const onBlur = () => keysDown.clear();
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
 
     const onResize = () => {
       if (!container) return;
@@ -345,7 +379,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         forward.y = 0;
         forward.normalize();
         right.crossVectors(forward, camera.up).normalize();
-        const speed = keysDown.has('shift') ? 8.0 : 3.0;
+        const baseSpeed = propsRef.current.isWorldView ? 320.0 : 3.5;
+        const speed = keysDown.has('shift') ? baseSpeed * 2.6 : baseSpeed;
         const move = new THREE.Vector3();
         if (keysDown.has('w')) move.addScaledVector(forward, speed);
         if (keysDown.has('s')) move.addScaledVector(forward, -speed);
@@ -366,9 +401,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       cancelAnimationFrame(animId);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('dblclick', onDblClick);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
       window.removeEventListener('resize', onResize);
       controls.dispose();
       renderer.dispose();
@@ -376,11 +413,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
   }, []);
 
-  // Update OrbitControls buttons based on editorMode
+  // Update OrbitControls buttons based on editorMode & spacePanning
   useEffect(() => {
     const controls = controlsRef.current;
     if (!controls) return;
-    if (editorMode === 'navigate') {
+    if (spacePanning) {
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    } else if (editorMode === 'navigate' || (isWorldView && editorMode === 'brush')) {
       controls.mouseButtons = {
         LEFT: THREE.MOUSE.ROTATE,
         MIDDLE: THREE.MOUSE.DOLLY,
@@ -393,10 +436,41 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         RIGHT: THREE.MOUSE.ROTATE,
       };
     }
-  }, [editorMode]);
+  }, [editorMode, spacePanning, isWorldView]);
 
-  // Center camera when grid origin shifts dramatically (teleport from 50k overview)
+  // Adjust camera frustum, fog, and orbit limits when switching between Local 3D and Full 50k 3D
+  const prevWorldViewRef = useRef<boolean>(isWorldView);
   const prevOriginRef = useRef<{ x: number; z: number } | null>(null);
+
+  useEffect(() => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    const scene = sceneRef.current;
+    if (!camera || !controls || !scene) return;
+
+    if (isWorldView) {
+      camera.near = 25;
+      camera.far = 140000;
+      camera.updateProjectionMatrix();
+      controls.minDistance = 800;
+      controls.maxDistance = 85000;
+      scene.fog = new THREE.FogExp2('#071122', 0.000009);
+    } else {
+      camera.near = 1;
+      camera.far = 8000;
+      camera.updateProjectionMatrix();
+      controls.minDistance = 20;
+      controls.maxDistance = 3200;
+      scene.fog = new THREE.FogExp2('#071122', 0.00055);
+    }
+
+    if (prevWorldViewRef.current !== isWorldView) {
+      prevOriginRef.current = null;
+      prevWorldViewRef.current = isWorldView;
+    }
+  }, [isWorldView]);
+
+  // Center camera when grid origin shifts dramatically, mode switches, or user presses F
   useEffect(() => {
     if (!grid || !controlsRef.current || !cameraRef.current) return;
     const cx = grid.origin_x + ((grid.width - 1) * grid.step) / 2;
@@ -405,12 +479,35 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     if (!prev || Math.hypot(cx - prev.x, cz - prev.z) > 150) {
       const span = grid.width * grid.step;
       const midH = grid.heights[Math.floor(grid.heights.length / 2)] ?? grid.sea_level;
-      controlsRef.current.target.set(cx, midH, cz);
-      cameraRef.current.position.set(cx, midH + span * 0.48, cz + span * 0.58);
+      const targetY = grid.sea_level + (midH - grid.sea_level) * verticalScale;
+      controlsRef.current.target.set(cx, targetY, cz);
+      cameraRef.current.position.set(cx, targetY + span * (isWorldView ? 0.56 : 0.48), cz + span * (isWorldView ? 0.62 : 0.58));
       controlsRef.current.update();
       prevOriginRef.current = { x: cx, z: cz };
     }
-  }, [grid]);
+  }, [grid, isWorldView, verticalScale]);
+
+  useEffect(() => {
+    if (focusTrigger === 0 || !grid || !controlsRef.current || !cameraRef.current) return;
+    let cx = grid.origin_x + ((grid.width - 1) * grid.step) / 2;
+    let cz = grid.origin_z + ((grid.depth - 1) * grid.step) / 2;
+    let span = grid.width * grid.step;
+    if (!isWorldView && selection) {
+      if (selection.type === 'rect') {
+        cx = (selection.min_x + selection.max_x) * 0.5;
+        cz = (selection.min_z + selection.max_z) * 0.5;
+        span = Math.max(120, Math.max(selection.max_x - selection.min_x, selection.max_z - selection.min_z) * 1.4);
+      } else if (selection.type === 'circle') {
+        cx = selection.cx;
+        cz = selection.cz;
+        span = Math.max(120, selection.radius * 2.6);
+      }
+    }
+    const targetY = sampleHeightAt(cx, cz);
+    controlsRef.current.target.set(cx, targetY, cz);
+    cameraRef.current.position.set(cx, targetY + span * 0.52, cz + span * 0.6);
+    controlsRef.current.update();
+  }, [focusTrigger]);
 
   // Update terrain & water mesh in-place when dimensions match (fast 60fps updates)
   useEffect(() => {
@@ -444,8 +541,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const wx = origin_x + gx * step;
         const idx = gz * width + gx;
         const h = heights[idx];
+        const renderH = grid.sea_level + (h - grid.sea_level) * verticalScale;
         positions[idx * 3] = wx;
-        positions[idx * 3 + 1] = h;
+        positions[idx * 3 + 1] = renderH;
         positions[idx * 3 + 2] = wz;
 
         let rgb: [number, number, number] = [0.5, 0.5, 0.5];
@@ -502,8 +600,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       const mat = terrainMeshRef.current.material as THREE.MeshStandardMaterial;
       const wantFlat = step <= 2;
-      if (mat.flatShading !== wantFlat) {
+      if (mat.flatShading !== wantFlat || mat.wireframe !== showWireframe) {
         mat.flatShading = wantFlat;
+        mat.wireframe = showWireframe;
         mat.needsUpdate = true;
       }
 
@@ -555,6 +654,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         roughness: 0.88,
         metalness: 0.04,
         flatShading: step <= 2,
+        wireframe: showWireframe,
       });
 
       const terrainMesh = new THREE.Mesh(geo, mat);
@@ -678,7 +778,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         window.clearTimeout(treeTimerRef.current);
       }
     };
-  }, [grid, viewLayer, showVegetation]);
+  }, [grid, viewLayer, showVegetation, verticalScale, showWireframe]);
 
   // Rebuild Selection Gizmo + Height Ceiling Preview
   useEffect(() => {
@@ -765,18 +865,36 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
   }, [selection, grid, maxHeightPreview]);
 
+  const modeHint = spacePanning
+    ? 'Modo Mover Mapa (Espaço): Arraste com o botão esquerdo para mover'
+    : isWorldView
+    ? 'Duplo-clique em qualquer lugar para abrir em 3D Local • Dir.: Orbitar • Espaço+Arrastar: Mover • WASD: Voar'
+    : editorMode === 'navigate'
+    ? 'Esq.: Orbitar • Dir. ou Espaço+Arrastar: Mover • WASD: Voar • F: Centralizar'
+    : editorMode === 'brush'
+    ? 'Clique/Arraste para esculpir • [ / ]: Raio • Espaço+Arrastar: Mover • Dir.: Orbitar'
+    : editorMode === 'select_polygon'
+    ? 'Clique para adicionar vértices • Enter: Aplicar • Esc: Limpar • Espaço+Arrastar: Mover'
+    : 'Arraste no terreno para selecionar • Enter: Aplicar • Esc: Limpar • Espaço+Arrastar: Mover';
+
   return (
     <div className="relative w-full h-full">
-      <div ref={containerRef} className="w-full h-full cursor-crosshair" />
+      <div
+        ref={containerRef}
+        className={`w-full h-full ${spacePanning ? 'cursor-grab' : editorMode === 'navigate' ? 'cursor-grab' : 'cursor-crosshair'}`}
+      />
       <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2 text-xs">
         <span className="rounded bg-slate-900/85 border border-slate-700/80 px-2.5 py-1 text-slate-200 backdrop-blur">
-          Controles: <b>WASD</b> Voar • <b>Dir.</b> Orbitar • <b>Scroll</b> Zoom
+          {isWorldView ? <b>Mapa Completo 3D (50k)</b> : <b>3D Local</b>} • <b>WASD</b> Voar • <b>Espaço</b> Mover • <b>F</b> Focar
         </span>
         {hoverInfo && (
           <span className="rounded bg-slate-900/85 border border-cyan-500/40 px-2.5 py-1 font-mono text-cyan-300 backdrop-blur">
             X: {hoverInfo.x} &nbsp; Y: {hoverInfo.y} &nbsp; Z: {hoverInfo.z}
           </span>
         )}
+      </div>
+      <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-slate-900/90 border border-slate-700/80 px-3.5 py-1 text-[11px] text-slate-300 backdrop-blur whitespace-nowrap">
+        {modeHint}
       </div>
     </div>
   );

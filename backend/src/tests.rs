@@ -1,5 +1,5 @@
 use crate::mca::build_region_mca;
-use crate::noise::sample_macro_column;
+use crate::noise::{sample_macro_column, sample_noise_spec};
 use crate::terrain::{
     TileData, WorldManager, apply_area_operation, encode_viewport_bin_gz, query_viewport_grid,
 };
@@ -72,6 +72,8 @@ fn test_50k_sparse_tiles_and_area_op_height_clamp_and_edge_smooth() {
         }),
         edge_smooth_radius: 20.0,
         edge_smooth_iterations: 5,
+        organic_edge_noise: Some(0.5),
+        erosion_passes: Some(3),
         climate: None,
     };
 
@@ -240,5 +242,83 @@ fn test_custom_8_continents_and_binary_viewport() {
     let expected = 32 + vp.width * vp.depth * 7;
     assert_eq!(raw.len(), expected);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_organic_noise_variants_and_erosion() {
+    for nt in [NoiseType::Ridged, NoiseType::Swiss, NoiseType::Terrace] {
+        let spec = NoiseOpSpec {
+            noise_type: nt,
+            seed: 4242,
+            scale: 80.0,
+            octaves: 5,
+            lacunarity: 2.05,
+            persistence: 0.5,
+            amplitude: 50.0,
+            offset: 0.0,
+            domain_warp: 24.0,
+            blend_mode: BlendMode::Add,
+        };
+        let v = sample_noise_spec(123.4, -456.7, &spec);
+        assert!(v.is_finite() && v.abs() <= 120.0);
+    }
+
+    let dir = temp_dir("organic");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "OrganicTest".to_string(),
+            seed: Some(99),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: None,
+        })
+        .unwrap();
+    let world_arc = mgr.get_world(&cfg.id).unwrap();
+    let mut world = world_arc.lock().unwrap();
+    let modified = apply_area_operation(
+        &mut world,
+        &AreaOperationRequest {
+            selection: SelectionMaskSpec {
+                shape: SelectionShape::Rect {
+                    min_x: -60.0,
+                    min_z: -60.0,
+                    max_x: 60.0,
+                    max_z: 60.0,
+                },
+                filter_min_height: None,
+                filter_max_height: None,
+                filter_max_slope: None,
+            },
+            max_solid_height: Some(115.0),
+            min_solid_height: None,
+            clamp_mode: Some(HeightClampMode::SoftKnee),
+            base_flatten_height: None,
+            base_flatten_strength: None,
+            noise: Some(NoiseOpSpec {
+                noise_type: NoiseType::Swiss,
+                seed: 888,
+                scale: 55.0,
+                octaves: 5,
+                lacunarity: 2.05,
+                persistence: 0.5,
+                amplitude: 45.0,
+                offset: 5.0,
+                domain_warp: 22.0,
+                blend_mode: BlendMode::Add,
+            }),
+            edge_smooth_radius: 24.0,
+            edge_smooth_iterations: 6,
+            organic_edge_noise: Some(0.65),
+            erosion_passes: Some(4),
+            climate: None,
+        },
+    )
+    .unwrap();
+    assert!(modified >= 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
