@@ -34,4 +34,6 @@ Acesse `http://localhost:5173`.
 ```bash
 docker compose up -d --build
 ```
-Acesse `http://IP_DA_SUA_VPS:8080`. Os mundos e exports ficam salvos em `./data`.
+Acesse `http://IP_DA_SUA_VPS:8080/TerraForge/`. Os mundos e exports ficam salvos em `./data`.
+
+O deploy do Compose compila o frontend com o caminho `/TerraForge/` e configura o backend para servir a aplicação e a API nesse prefixo. Para servir em outro caminho, ajuste `VITE_BASE_PATH` nos argumentos de build e `BASE_PATH` no ambiente do serviço.

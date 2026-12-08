@@ -8,6 +8,8 @@ import type {
   WorldConfig,
 } from './types';
 
+const apiBase = `${import.meta.env.BASE_URL}api`;
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -26,9 +28,13 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+function apiUrl(path: string): string {
+  return `${apiBase}${path}`;
+}
+
 export const api = {
   async listWorlds(): Promise<WorldConfig[]> {
-    const data = await jsonFetch<{ worlds: WorldConfig[] }>('/api/worlds');
+    const data = await jsonFetch<{ worlds: WorldConfig[] }>(apiUrl('/worlds'));
     return data.worlds;
   },
 
@@ -40,7 +46,7 @@ export const api = {
     max_y?: number;
     sea_level?: number;
   }): Promise<WorldConfig> {
-    const data = await jsonFetch<{ world: WorldConfig }>('/api/worlds', {
+    const data = await jsonFetch<{ world: WorldConfig }>(apiUrl('/worlds'), {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -52,7 +58,7 @@ export const api = {
     continentalRules: ContinentalRulesConfig,
     clearEditedTiles = false
   ): Promise<WorldConfig> {
-    const data = await jsonFetch<{ world: WorldConfig }>(`/api/worlds/${worldId}/continents`, {
+    const data = await jsonFetch<{ world: WorldConfig }>(apiUrl(`/worlds/${worldId}/continents`), {
       method: 'PUT',
       body: JSON.stringify({
         continental_rules: continentalRules,
@@ -63,7 +69,7 @@ export const api = {
   },
 
   async getOverview(worldId: string, gridSize = 240, signal?: AbortSignal): Promise<OverviewResponse> {
-    const res = await fetch(`/api/worlds/${worldId}/overview.bin?grid_size=${gridSize}`, { signal });
+    const res = await fetch(apiUrl(`/worlds/${worldId}/overview.bin?grid_size=${gridSize}`), { signal });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -125,7 +131,7 @@ export const api = {
       radius: String(Math.round(radius)),
       step: String(Math.max(1, Math.round(step))),
     });
-    const res = await fetch(`/api/worlds/${worldId}/viewport.bin?${params}`, { signal });
+    const res = await fetch(apiUrl(`/worlds/${worldId}/viewport.bin?${params}`), { signal });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -179,25 +185,25 @@ export const api = {
   },
 
   async applyAreaOp(worldId: string, op: AreaOperationRequest): Promise<{ modified_tiles: number }> {
-    return jsonFetch(`/api/worlds/${worldId}/area-op`, {
+    return jsonFetch(apiUrl(`/worlds/${worldId}/area-op`), {
       method: 'POST',
       body: JSON.stringify(op),
     });
   },
 
   async applyBrush(worldId: string, stroke: BrushStrokeRequest): Promise<{ modified_tiles: number }> {
-    return jsonFetch(`/api/worlds/${worldId}/brush`, {
+    return jsonFetch(apiUrl(`/worlds/${worldId}/brush`), {
       method: 'POST',
       body: JSON.stringify(stroke),
     });
   },
 
   async undo(worldId: string): Promise<{ changed: boolean }> {
-    return jsonFetch(`/api/worlds/${worldId}/undo`, { method: 'POST' });
+    return jsonFetch(apiUrl(`/worlds/${worldId}/undo`), { method: 'POST' });
   },
 
   async redo(worldId: string): Promise<{ changed: boolean }> {
-    return jsonFetch(`/api/worlds/${worldId}/redo`, { method: 'POST' });
+    return jsonFetch(apiUrl(`/worlds/${worldId}/redo`), { method: 'POST' });
   },
 
   async startExport(
@@ -211,13 +217,20 @@ export const api = {
       include_datapack: boolean;
     }
   ): Promise<ExportJobStatus> {
-    return jsonFetch(`/api/worlds/${worldId}/export`, {
+    return jsonFetch(apiUrl(`/worlds/${worldId}/export`), {
       method: 'POST',
       body: JSON.stringify(req),
     });
   },
 
   async getExportStatus(jobId: string): Promise<ExportJobStatus> {
-    return jsonFetch(`/api/exports/${jobId}`);
+    const status = await jsonFetch<ExportJobStatus>(apiUrl(`/exports/${jobId}`));
+    if (status.download_url?.startsWith('/api/')) {
+      return {
+        ...status,
+        download_url: `${import.meta.env.BASE_URL}${status.download_url.slice(1)}`,
+      };
+    }
+    return status;
   },
 };

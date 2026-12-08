@@ -8,6 +8,7 @@ mod tests;
 
 use crate::api::{AppState, api_router};
 use crate::terrain::WorldManager;
+use axum::Router;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -63,6 +64,13 @@ async fn main() -> anyhow::Result<()> {
             app = app.fallback_service(
                 ServeDir::new(static_path).not_found_service(ServeFile::new(index)),
             );
+        }
+    }
+
+    if let Ok(base_path) = std::env::var("BASE_PATH") {
+        let base_path = base_path.trim_matches('/');
+        if !base_path.is_empty() {
+            app = Router::new().nest(&format!("/{}", base_path), app);
         }
     }
 
