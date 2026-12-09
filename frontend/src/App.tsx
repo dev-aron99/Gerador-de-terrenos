@@ -3,6 +3,7 @@ import { api } from './api';
 import { AreaOpPanel } from './components/AreaOpPanel';
 import { BrushPanel } from './components/BrushPanel';
 import { ContinentsPanel } from './components/ContinentsPanel';
+import { ContinentStudioModal } from './components/ContinentStudioModal';
 import { ExportModal } from './components/ExportModal';
 import { NewWorldModal } from './components/NewWorldModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -73,6 +74,7 @@ export default function App() {
   });
   const [selectedContinentId, setSelectedContinentId] = useState<string | null>(null);
   const [pickingContinentId, setPickingContinentId] = useState<string | null>(null);
+  const [editingContinentId, setEditingContinentId] = useState<string | null>(null);
 
   const viewportAbortRef = useRef<AbortController | null>(null);
   const brushInFlightRef = useRef(false);
@@ -899,6 +901,10 @@ export default function App() {
                 busy={busy}
                 onApply={handleApplyContinents}
                 onTeleport={(wx, wz) => loadViewport(wx, wz)}
+                onEditContinent={(c) => {
+                  setSelectedContinentId(c.id);
+                  setEditingContinentId(c.id);
+                }}
               />
             )}
           </div>
@@ -933,6 +939,37 @@ export default function App() {
       )}
 
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+
+      {editingContinentId && (() => {
+        const targetContinent = draftRules.continents.find((c) => c.id === editingContinentId);
+        if (!targetContinent) return null;
+        return (
+          <ContinentStudioModal
+            continent={targetContinent}
+            busy={busy}
+            onClose={() => setEditingContinentId(null)}
+            onSave={async (updatedRule, dive3d) => {
+              const nextRules: ContinentalRulesConfig = {
+                ...draftRules,
+                enabled: true,
+                continents: draftRules.continents.map((c) =>
+                  c.id === updatedRule.id ? updatedRule : c
+                ),
+              };
+              setDraftRules(nextRules);
+              setSelectedContinentId(updatedRule.id);
+              await handleApplyContinents(nextRules, false);
+              setEditingContinentId(null);
+              if (dive3d) {
+                await handleDiveToLocal(
+                  Math.round(updatedRule.center_x),
+                  Math.round(updatedRule.center_z)
+                );
+              }
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

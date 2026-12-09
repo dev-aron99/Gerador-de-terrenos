@@ -4,6 +4,7 @@ import type {
   ContinentalRulesConfig,
   ExportJobStatus,
   OverviewResponse,
+  UndergroundConfig,
   ViewportGridResponse,
   WorldConfig,
 } from './types';
@@ -215,6 +216,7 @@ export const api = {
       max_z: number;
       include_vegetation: boolean;
       include_datapack: boolean;
+      underground?: UndergroundConfig;
     }
   ): Promise<ExportJobStatus> {
     return jsonFetch(apiUrl(`/worlds/${worldId}/export`), {

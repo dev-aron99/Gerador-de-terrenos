@@ -1,8 +1,73 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const TILE_SIZE: usize = 512;
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNKS_PER_TILE: usize = 32; // 32 * 16 = 512
+
+pub fn encode_b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn decode_b64(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let c = if pad2 { 0 } else { val(chunk[2])? };
+        let d = if pad3 { 0 } else { val(chunk[3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u16)]
@@ -317,6 +382,13 @@ pub enum ContinentClimate {
     CherryHighlands,
 }
 
+#[derive(Debug, Clone)]
+pub struct ContinentDesignBuffers {
+    pub res: usize,
+    pub mask: Vec<u8>,
+    pub zones: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContinentRule {
     pub id: String,
@@ -330,6 +402,38 @@ pub struct ContinentRule {
     pub max_elevation: f32,
     #[serde(default)]
     pub climate: ContinentClimate,
+    #[serde(default)]
+    pub design_res: u16,
+    #[serde(default)]
+    pub mask_b64: Option<String>,
+    #[serde(default)]
+    pub zones_b64: Option<String>,
+    #[serde(skip)]
+    pub decoded: Option<Arc<ContinentDesignBuffers>>,
+}
+
+impl ContinentRule {
+    pub fn hydrate(&mut self) {
+        let res = self.design_res as usize;
+        if (16..=256).contains(&res) {
+            let expected = res * res;
+            if let Some(m_b64) = &self.mask_b64 {
+                if let Some(mask) = decode_b64(m_b64) {
+                    if mask.len() == expected {
+                        let zones = self
+                            .zones_b64
+                            .as_deref()
+                            .and_then(decode_b64)
+                            .filter(|z| z.len() == expected)
+                            .unwrap_or_else(|| vec![0_u8; expected]);
+                        self.decoded = Some(Arc::new(ContinentDesignBuffers { res, mask, zones }));
+                        return;
+                    }
+                }
+            }
+        }
+        self.decoded = None;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +441,14 @@ pub struct ContinentalRulesConfig {
     pub enabled: bool,
     pub ocean_margin: f32,
     pub continents: Vec<ContinentRule>,
+}
+
+impl ContinentalRulesConfig {
+    pub fn hydrate(&mut self) {
+        for c in &mut self.continents {
+            c.hydrate();
+        }
+    }
 }
 
 impl Default for ContinentalRulesConfig {
@@ -580,6 +692,58 @@ pub struct OverviewResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OreDistributionConfig {
+    pub coal: f32,
+    pub copper: f32,
+    pub iron: f32,
+    pub gold: f32,
+    pub redstone: f32,
+    pub lapis: f32,
+    pub diamond: f32,
+    pub emerald: f32,
+}
+
+impl Default for OreDistributionConfig {
+    fn default() -> Self {
+        Self {
+            coal: 1.0,
+            copper: 1.0,
+            iron: 1.0,
+            gold: 1.0,
+            redstone: 1.0,
+            lapis: 1.0,
+            diamond: 1.0,
+            emerald: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UndergroundConfig {
+    pub caves_enabled: bool,
+    pub cave_density: f32,
+    pub surface_openings: bool,
+    pub lava_level: i32,
+    pub ores_enabled: bool,
+    pub ores: OreDistributionConfig,
+}
+
+impl Default for UndergroundConfig {
+    fn default() -> Self {
+        Self {
+            caves_enabled: true,
+            cave_density: 0.45,
+            surface_openings: true,
+            lava_level: -54,
+            ores_enabled: true,
+            ores: OreDistributionConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportWorldRequest {
     /// Bounding box in block coordinates to export into Minecraft Anvil (.mca).
     /// Can cover an edited zone (e.g. -1024..1024) or full 50k x 50k world.
@@ -589,6 +753,8 @@ pub struct ExportWorldRequest {
     pub max_z: i32,
     pub include_vegetation: bool,
     pub include_datapack: bool,
+    #[serde(default)]
+    pub underground: UndergroundConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

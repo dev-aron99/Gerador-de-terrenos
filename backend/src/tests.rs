@@ -5,8 +5,8 @@ use crate::terrain::{
 };
 use crate::types::{
     AreaOperationRequest, BlendMode, ContinentClimate, ContinentRule, ContinentalRulesConfig,
-    CreateWorldRequest, HeightClampMode, NoiseOpSpec, NoiseType, SelectionMaskSpec,
-    SelectionShape, ViewportQuery,
+    CreateWorldRequest, HeightClampMode, MaterialId, NoiseOpSpec, NoiseType, SelectionMaskSpec,
+    SelectionShape, UndergroundConfig, ViewportQuery, encode_b64,
 };
 use flate2::read::GzDecoder;
 use std::io::Read;
@@ -124,7 +124,7 @@ fn test_anvil_mca_generation_valid_header() {
         .unwrap();
 
     let tile = TileData::generate_procedural(0, 0, &cfg);
-    let mca = build_region_mca(&tile, cfg.min_y, cfg.max_y, cfg.seed, true).unwrap();
+    let mca = build_region_mca(&tile, cfg.min_y, cfg.max_y, cfg.seed, true, &UndergroundConfig::default()).unwrap();
     // Anvil files always have 8192-byte header (4096 locations + 4096 timestamps) + sector-aligned chunks
     assert!(mca.len() > 8192);
     assert_eq!(mca.len() % 4096, 0);
@@ -161,6 +161,10 @@ fn test_custom_8_continents_and_binary_viewport() {
             } else {
                 ContinentClimate::Temperate
             },
+            design_res: 0,
+            mask_b64: None,
+            zones_b64: None,
+            decoded: None,
         });
     }
 
@@ -320,5 +324,131 @@ fn test_organic_noise_variants_and_erosion() {
     )
     .unwrap();
     assert!(modified >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_custom_drawn_continent_and_lencois_canyons_zones() {
+    let res = 96_usize;
+    let mut mask = vec![0_u8; res * res];
+    let mut zones = vec![0_u8; res * res];
+
+    // Draw custom island silhouette: land in inner circle (dist < 0.72), Lençóis (4) on west half, Canyons (3) on east half
+    for z in 0..res {
+        for x in 0..res {
+            let nx = (x as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            let nz = (z as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            let d = (nx * nx + nz * nz).sqrt();
+            if d < 0.72 {
+                let w = ((0.72 - d) / 0.25).clamp(0.0, 1.0);
+                mask[z * res + x] = (w * 255.0).round() as u8;
+                zones[z * res + x] = if nx < 0.0 { 4 } else { 3 };
+            }
+        }
+    }
+
+    let mut rule = ContinentRule {
+        id: "drawn1".to_string(),
+        name: "Ilha Lençóis & Cânions".to_string(),
+        center_x: 2000.0,
+        center_z: -1500.0,
+        size_blocks: 6000.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.1,
+        max_elevation: 180.0,
+        climate: ContinentClimate::Auto,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask)),
+        zones_b64: Some(encode_b64(&zones)),
+        decoded: None,
+    };
+    rule.hydrate();
+    assert!(rule.decoded.is_some());
+
+    let dir = temp_dir("drawn_continent");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "DrawnTest".to_string(),
+            seed: Some(4242),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: Some(ContinentalRulesConfig {
+                enabled: true,
+                ocean_margin: 1800.0,
+                continents: vec![rule],
+            }),
+        })
+        .unwrap();
+
+    // West side (Lençóis zone): verify sand dunes + interdune lagoon water_level exists
+    let mut found_sand_crest = false;
+    let mut found_lagoon = false;
+    for dx in (-1500..=-300).step_by(12) {
+        let col = sample_macro_column(
+            2000 + dx,
+            -1500,
+            cfg.seed,
+            cfg.sea_level,
+            cfg.min_y,
+            cfg.max_y,
+            &cfg.macro_climate,
+            &cfg.continental_rules,
+        );
+        if col.material == MaterialId::Sand && col.height > cfg.sea_level as f32 + 4.0 {
+            found_sand_crest = true;
+        }
+        if col.material == MaterialId::Sand && col.height < cfg.sea_level as f32 && col.water_level >= cfg.sea_level as f32 {
+            found_lagoon = true;
+        }
+    }
+    assert!(found_sand_crest, "Expected Lençóis sand dune crests");
+    assert!(found_lagoon, "Expected Lençóis interdune lagoons");
+
+    // Outside drawn continent must be ocean
+    let ocean = sample_macro_column(
+        2000 + 3800,
+        -1500,
+        cfg.seed,
+        cfg.sea_level,
+        cfg.min_y,
+        cfg.max_y,
+        &cfg.macro_climate,
+        &cfg.continental_rules,
+    );
+    assert!(ocean.height < cfg.sea_level as f32);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_caves_and_ores_in_mca_export() {
+    let dir = temp_dir("caves_ores");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "CavesOres".to_string(),
+            seed: Some(9090),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(320),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: None,
+        })
+        .unwrap();
+
+    let tile = TileData::generate_procedural(0, 0, &cfg);
+    let mut ug = UndergroundConfig::default();
+    ug.caves_enabled = true;
+    ug.cave_density = 0.65;
+    ug.ores_enabled = true;
+    ug.ores.diamond = 2.5;
+    let mca = build_region_mca(&tile, cfg.min_y, cfg.max_y, cfg.seed, true, &ug).unwrap();
+    assert!(mca.len() > 8192);
+    assert_eq!(mca.len() % 4096, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

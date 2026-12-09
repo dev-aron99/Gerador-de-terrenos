@@ -313,9 +313,10 @@ impl WorldInstance {
 
     pub fn update_continental_rules(
         &mut self,
-        rules: ContinentalRulesConfig,
+        mut rules: ContinentalRulesConfig,
         clear_edited: bool,
     ) -> Result<WorldConfig> {
+        rules.hydrate();
         self.config.continental_rules = rules;
         self.tile_cache.clear();
         if clear_edited {
@@ -383,6 +384,7 @@ impl WorldManager {
                         }
                     }
                     cfg.edited_tiles_count = edited_tiles.len();
+                    cfg.continental_rules.hydrate();
                     let instance = WorldInstance {
                         config: cfg.clone(),
                         root_dir: path,
@@ -420,6 +422,10 @@ impl WorldManager {
     pub fn create_world(&self, req: CreateWorldRequest) -> Result<WorldConfig> {
         let id = Uuid::new_v4().to_string()[..8].to_string();
         let size_blocks = req.size_blocks.unwrap_or(50_000).clamp(1024, 100_000);
+        let mut continental_rules = req
+            .continental_rules
+            .unwrap_or_else(ContinentalRulesConfig::default);
+        continental_rules.hydrate();
         let cfg = WorldConfig {
             id: id.clone(),
             name: if req.name.trim().is_empty() {
@@ -433,9 +439,7 @@ impl WorldManager {
             max_y: req.max_y.unwrap_or(384).clamp(256, 1024),
             sea_level: req.sea_level.unwrap_or(62),
             macro_climate: req.macro_climate.unwrap_or_else(MacroClimateConfig::default),
-            continental_rules: req
-                .continental_rules
-                .unwrap_or_else(ContinentalRulesConfig::default),
+            continental_rules,
             edited_tiles_count: 0,
         };
 

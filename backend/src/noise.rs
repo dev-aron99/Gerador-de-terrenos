@@ -20,6 +20,68 @@ pub fn hash2d(ix: i64, iz: i64, seed: u64) -> u64 {
 }
 
 #[inline]
+pub fn hash3d(ix: i64, iy: i64, iz: i64, seed: u64) -> u64 {
+    let hx = (ix as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let hy = (iy as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    let hz = (iz as u64).wrapping_mul(0xc2b2ae3d27d4eb4f);
+    splitmix64(hx ^ hy ^ hz ^ seed)
+}
+
+#[inline]
+fn grad3(hash: u64, dx: f32, dy: f32, dz: f32) -> f32 {
+    match hash & 15 {
+        0 => dx + dy,
+        1 => -dx + dy,
+        2 => dx - dy,
+        3 => -dx - dy,
+        4 => dx + dz,
+        5 => -dx + dz,
+        6 => dx - dz,
+        7 => -dx - dz,
+        8 => dy + dz,
+        9 => -dy + dz,
+        10 => dy - dz,
+        11 => -dy - dz,
+        12 => dy + dx,
+        13 => -dy + dz,
+        14 => dy - dx,
+        _ => -dy - dz,
+    }
+}
+
+/// Fast deterministic 3D gradient noise returning approximately [-1.0, 1.0].
+pub fn noise3(x: f32, y: f32, z: f32, seed: u64) -> f32 {
+    let xi = x.floor() as i64;
+    let yi = y.floor() as i64;
+    let zi = z.floor() as i64;
+    let xf = x - x.floor();
+    let yf = y - y.floor();
+    let zf = z - z.floor();
+
+    let u = fade(xf);
+    let v = fade(yf);
+    let w = fade(zf);
+
+    let g000 = grad3(hash3d(xi, yi, zi, seed), xf, yf, zf);
+    let g100 = grad3(hash3d(xi + 1, yi, zi, seed), xf - 1.0, yf, zf);
+    let g010 = grad3(hash3d(xi, yi + 1, zi, seed), xf, yf - 1.0, zf);
+    let g110 = grad3(hash3d(xi + 1, yi + 1, zi, seed), xf - 1.0, yf - 1.0, zf);
+    let g001 = grad3(hash3d(xi, yi, zi + 1, seed), xf, yf, zf - 1.0);
+    let g101 = grad3(hash3d(xi + 1, yi, zi + 1, seed), xf - 1.0, yf, zf - 1.0);
+    let g011 = grad3(hash3d(xi, yi + 1, zi + 1, seed), xf, yf - 1.0, zf - 1.0);
+    let g111 = grad3(hash3d(xi + 1, yi + 1, zi + 1, seed), xf - 1.0, yf - 1.0, zf - 1.0);
+
+    let x00 = lerp(g000, g100, u);
+    let x10 = lerp(g010, g110, u);
+    let x01 = lerp(g001, g101, u);
+    let x11 = lerp(g011, g111, u);
+
+    let y0 = lerp(x00, x10, v);
+    let y1 = lerp(x01, x11, v);
+    (lerp(y0, y1, w) * 0.78).clamp(-1.0, 1.0)
+}
+
+#[inline]
 fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
@@ -296,11 +358,13 @@ pub fn sample_macro_column(
     let mut height;
     let mut on_land = cont > -0.04;
     let mut best_continent: Option<(&ContinentRule, f32)> = None;
+    let mut zone_weights = [0.0_f32; 7];
+    let mut has_custom_zones = false;
 
     if continental_rules.enabled && !continental_rules.continents.is_empty() {
         let mut best_land = 0.0_f32;
         let mut min_d = f32::INFINITY;
-        let mut winner: Option<&ContinentRule> = None;
+        let mut winner: Option<(&ContinentRule, f32, f32)> = None;
 
         // Evaluate coastline organic warp once per sample
         let coast_n1 = simplex2(x / 1600.0, z / 1600.0, seed ^ 0x771);
@@ -318,24 +382,52 @@ pub fn sample_macro_column(
             let rz = (dx * sin_r + dz * cos_r) / (radius * aspect);
 
             let rough = c.coastline_roughness.clamp(0.0, 1.5);
-            let d = (rx * rx + rz * rz).sqrt() + base_coast_warp * rough;
-            if d < min_d {
-                min_d = d;
+            let radial_d = (rx * rx + rz * rz).sqrt();
+
+            let (land_i, dist_metric, w_rx, w_rz) = if let Some(design) = &c.decoded {
+                // Custom drawn silhouette: bilinearly sample 96x96 local mask with organic coastline warp
+                let wrx = rx + coast_n1 * rough * 0.09 + coast_n2 * rough * 0.04;
+                let wrz = rz + coast_n2 * rough * 0.09 - coast_n1 * rough * 0.04;
+                let u = ((wrx + 1.0) * 0.5) * (design.res - 1) as f32;
+                let v = ((wrz + 1.0) * 0.5) * (design.res - 1) as f32;
+                if u >= 0.0 && u <= (design.res - 1) as f32 && v >= 0.0 && v <= (design.res - 1) as f32 {
+                    let x0 = (u.floor() as usize).min(design.res - 2);
+                    let z0 = (v.floor() as usize).min(design.res - 2);
+                    let tx = u - x0 as f32;
+                    let tz = v - z0 as f32;
+                    let r = design.res;
+                    let m00 = design.mask[z0 * r + x0] as f32 / 255.0;
+                    let m10 = design.mask[z0 * r + x0 + 1] as f32 / 255.0;
+                    let m01 = design.mask[(z0 + 1) * r + x0] as f32 / 255.0;
+                    let m11 = design.mask[(z0 + 1) * r + x0 + 1] as f32 / 255.0;
+                    let m = lerp(lerp(m00, m10, tx), lerp(m01, m11, tx), tz);
+                    let dm = if m > 0.01 { 0.85 - m * 0.5 } else { 1.05 + radial_d * 0.25 };
+                    (m, dm, wrx, wrz)
+                } else {
+                    (0.0, 1.05 + (radial_d - 0.8).max(0.0), wrx, wrz)
+                }
+            } else {
+                let d = radial_d + base_coast_warp * rough;
+                let li = 1.0 - smoothstep(0.28, 1.02, d);
+                (li, d, rx, rz)
+            };
+
+            if dist_metric < min_d {
+                min_d = dist_metric;
             }
-            let land_i = 1.0 - smoothstep(0.28, 1.02, d);
             if land_i > best_land {
                 best_land = land_i;
-                winner = Some(c);
+                winner = Some((c, w_rx, w_rz));
             }
         }
 
-        if best_land <= 0.001 {
+        if best_land <= 0.01 {
             // Guaranteed open ocean outside the N configured continents
             let shelf = smoothstep(1.0, 1.45, min_d);
             height = sea - 4.0 - shelf * 24.0 + detail * 2.2;
             on_land = false;
         } else {
-            let c = winner.unwrap();
+            let (c, w_rx, w_rz) = winner.unwrap();
             best_continent = Some((c, best_land));
             on_land = best_land > 0.14;
 
@@ -346,7 +438,107 @@ pub fn sample_macro_column(
             let inland_hills = interior_plateau * (0.14 * max_gain + rolling * 0.18 * max_gain);
             let peaks = ridges.powf(1.55) * mountain_mask * (max_gain * 0.68);
             let coastal_ramp = smoothstep(0.0, 0.25, best_land) * 6.0 - (1.0 - smoothstep(0.0, 0.18, best_land)) * 6.0;
-            height = sea + coastal_ramp + inland_hills + peaks + detail * 6.0;
+            let auto_h = sea + coastal_ramp + inland_hills + peaks + detail * 6.0;
+
+            // Sample bilinear 4-corner terrain zone weights if this continent has a custom studio design
+            if let Some(design) = &c.decoded {
+                let u = ((w_rx + 1.0) * 0.5 * (design.res - 1) as f32).clamp(0.0, (design.res - 1) as f32);
+                let v = ((w_rz + 1.0) * 0.5 * (design.res - 1) as f32).clamp(0.0, (design.res - 1) as f32);
+                let x0 = (u.floor() as usize).min(design.res - 2);
+                let z0 = (v.floor() as usize).min(design.res - 2);
+                let tx = u - x0 as f32;
+                let tz = v - z0 as f32;
+                let r = design.res;
+                let corners = [
+                    (design.zones[z0 * r + x0] as usize, (1.0 - tx) * (1.0 - tz)),
+                    (design.zones[z0 * r + x0 + 1] as usize, tx * (1.0 - tz)),
+                    (design.zones[(z0 + 1) * r + x0] as usize, (1.0 - tx) * tz),
+                    (design.zones[(z0 + 1) * r + x0 + 1] as usize, tx * tz),
+                ];
+                for &(zid, w) in &corners {
+                    let clamped_id = if zid < 7 { zid } else { 0 };
+                    zone_weights[clamped_id] += w;
+                }
+                has_custom_zones = zone_weights[1..].iter().any(|&w| w > 0.01);
+            } else {
+                zone_weights[0] = 1.0;
+            }
+
+            if !has_custom_zones {
+                height = auto_h;
+            } else {
+                let mut blended_h = 0.0_f32;
+                let mut total_w = 0.0_f32;
+
+                // 0: Auto
+                if zone_weights[0] > 0.01 {
+                    blended_h += auto_h * zone_weights[0];
+                    total_w += zone_weights[0];
+                }
+                // 1: Plains (gentle rolling meadows)
+                if zone_weights[1] > 0.01 {
+                    let plains_h = sea + coastal_ramp + interior_plateau * 9.0 + detail * 6.5;
+                    blended_h += plains_h * zone_weights[1];
+                    total_w += zone_weights[1];
+                }
+                // 2: Mountains (tall Musgrave ridges)
+                if zone_weights[2] > 0.01 {
+                    let m_ridges = ridged_fbm(x / 320.0, z / 320.0, seed ^ 0x812, 5);
+                    let mtn_h = sea + coastal_ramp + interior_plateau * (max_gain * 0.25) + m_ridges.powf(1.35) * (max_gain * 0.85) + detail * 7.0;
+                    blended_h += mtn_h * zone_weights[2];
+                    total_w += zone_weights[2];
+                }
+                // 3: Canyons (stepped mesas + meandering steep chasms)
+                if zone_weights[3] > 0.01 {
+                    let plateau_raw = (fbm_simplex(x / 460.0, z / 460.0, seed ^ 0x823, 3, 2.0, 0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let steps = 5.0_f32;
+                    let s_scaled = plateau_raw * steps;
+                    let s_fl = s_scaled.floor();
+                    let s_f = s_scaled - s_fl;
+                    let terraced = (s_fl + s_f * s_f * (3.0 - 2.0 * s_f)) / steps;
+                    let canyon_warp = simplex2(x / 300.0, z / 300.0, seed ^ 0x824) * 95.0;
+                    let chasm_n = fbm_simplex((x + canyon_warp) / 420.0, (z - canyon_warp) / 420.0, seed ^ 0x825, 3, 2.0, 0.5).abs();
+                    let chasm_cut = 1.0 - smoothstep(0.02, 0.16, chasm_n);
+                    let mesa_h = sea + 36.0 + terraced * (max_gain * 0.42) + detail * 2.5;
+                    let canyon_floor = sea + 4.0 + detail * 2.5;
+                    let canyon_h = lerp(mesa_h, canyon_floor, chasm_cut * 0.92);
+                    let final_canyon = lerp(sea + coastal_ramp, canyon_h, interior_plateau);
+                    blended_h += final_canyon * zone_weights[3];
+                    total_w += zone_weights[3];
+                }
+                // 4: Lençóis Maranhenses (directional wind-warped barchan sand dunes + interdune turquoise lagoons)
+                if zone_weights[4] > 0.01 {
+                    let ang = 0.56_f32; // ~32 deg wind axis
+                    let wx_d = x * ang.cos() - z * ang.sin();
+                    let wz_d = x * ang.sin() + z * ang.cos();
+                    let dune_warp = simplex2(wx_d / 160.0, wz_d / 160.0, seed ^ 0x831) * 1.45
+                        + simplex2(wx_d / 55.0, wz_d / 55.0, seed ^ 0x832) * 0.42;
+                    let cross = simplex2(wx_d / 280.0 + 9.2, wz_d / 140.0 - 4.5, seed ^ 0x833) * 0.5 + 0.5;
+                    let wave = ((wx_d / 26.0 + dune_warp).sin() * 0.5 + 0.5).powf(1.3);
+                    // Crest rises up to +16 blocks; interdune troughs dip to sea - 2.6 for crystal lagoons
+                    let dune_raw = sea - 2.6 + wave * (14.5 + cross * 5.0);
+                    let lencois_h = lerp(sea + coastal_ramp * 0.4, dune_raw, smoothstep(0.05, 0.35, best_land));
+                    blended_h += lencois_h * zone_weights[4];
+                    total_w += zone_weights[4];
+                }
+                // 5: Hills (velvety Swiss rolling hills & forests)
+                if zone_weights[5] > 0.01 {
+                    let hill_n = fbm_simplex(x / 240.0, z / 240.0, seed ^ 0x841, 4, 2.0, 0.48);
+                    let hills_h = sea + coastal_ramp + interior_plateau * (22.0 + hill_n * 24.0) + detail * 6.0;
+                    blended_h += hills_h * zone_weights[5];
+                    total_w += zone_weights[5];
+                }
+                // 6: Volcanic (sharp craggy Voronoi/ridged peaks)
+                if zone_weights[6] > 0.01 {
+                    let v_crag = (1.0 - simplex2(x / 140.0, z / 140.0, seed ^ 0x851).abs()).powf(1.4);
+                    let v_vor = (voronoi2(x / 190.0, z / 190.0, seed ^ 0x852) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let volc_h = sea + coastal_ramp + interior_plateau * (26.0 + (v_crag * 0.55 + v_vor * 0.45) * max_gain * 0.85);
+                    blended_h += volc_h * zone_weights[6];
+                    total_w += zone_weights[6];
+                }
+
+                height = if total_w > 0.0 { blended_h / total_w } else { auto_h };
+            }
 
             if height > c.max_elevation {
                 let excess = height - c.max_elevation;
@@ -360,8 +552,8 @@ pub fn sample_macro_column(
             + detail * 14.0;
     }
 
-    // Carve rivers down toward sea level - 3 when on land
-    if on_land && river_factor > 0.01 && height < sea + 65.0 {
+    // Carve rivers down toward sea level - 3 when on land (skip inside Lençóis dunes)
+    if on_land && zone_weights[4] < 0.35 && river_factor > 0.01 && height < sea + 65.0 {
         let river_target = sea - 3.5;
         let carve_blend = river_factor * (1.0 - ((height - sea) / 65.0).clamp(0.0, 1.0));
         height = lerp(height, river_target, carve_blend * 0.88);
@@ -414,8 +606,8 @@ pub fn sample_macro_column(
         }
     }
 
-    let is_river = on_land && river_factor > 0.55 && height <= sea + 1.5;
-    let (biome, material, vegetation) = classify_column(
+    let is_river = on_land && zone_weights[4] < 0.35 && river_factor > 0.55 && height <= sea + 1.5;
+    let (mut biome, mut material, mut vegetation) = classify_column(
         height,
         sea,
         temperature,
@@ -423,6 +615,69 @@ pub fn sample_macro_column(
         is_river,
         detail,
     );
+
+    // Zone-specific surface classification when painted in Continent Studio
+    if has_custom_zones {
+        let mut dom_id = 0_usize;
+        let mut dom_w = 0.0_f32;
+        for (zid, &zw) in zone_weights.iter().enumerate() {
+            if zw > dom_w {
+                dom_w = zw;
+                dom_id = zid;
+            }
+        }
+        if dom_w > 0.4 {
+            match dom_id {
+                1 => {
+                    // Planícies
+                    if height >= sea + 2.0 {
+                        biome = if temperature < 0.1 { BiomeId::SnowyTaiga } else { BiomeId::Plains };
+                        material = if temperature < 0.1 { MaterialId::SnowBlock } else { MaterialId::GrassBlock };
+                        vegetation = vegetation.min(35);
+                    }
+                }
+                2 => {
+                    // Montanhas
+                    if height > sea + 85.0 {
+                        biome = if temperature < 0.2 { BiomeId::FrozenPeaks } else { BiomeId::JaggedPeaks };
+                        material = if temperature < 0.2 { MaterialId::SnowBlock } else { MaterialId::Stone };
+                        vegetation = 0;
+                    }
+                }
+                3 => {
+                    // Cânions / Mesas
+                    if height >= sea + 1.5 {
+                        biome = BiomeId::Badlands;
+                        material = if height > sea + 36.0 { MaterialId::Terracotta } else { MaterialId::RedSand };
+                        vegetation = 5;
+                    }
+                }
+                4 => {
+                    // Lençóis Maranhenses: golden sand dunes + crystal freshwater lagoons
+                    biome = if height < sea + 0.4 { BiomeId::Beach } else { BiomeId::Desert };
+                    material = MaterialId::Sand;
+                    vegetation = 0;
+                }
+                5 => {
+                    // Colinas / Floresta
+                    if height >= sea + 2.0 {
+                        biome = if detail > 0.2 { BiomeId::BirchForest } else { BiomeId::Forest };
+                        material = MaterialId::GrassBlock;
+                        vegetation = vegetation.max(150);
+                    }
+                }
+                6 => {
+                    // Vulcânico
+                    if height >= sea + 2.0 {
+                        biome = if height > sea + 55.0 { BiomeId::JaggedPeaks } else { BiomeId::StonyPeaks };
+                        material = if detail > 0.15 { MaterialId::Deepslate } else { MaterialId::Stone };
+                        vegetation = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     let water_level = if height < sea { sea } else { min_y as f32 };
 

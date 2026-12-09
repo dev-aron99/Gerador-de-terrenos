@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ContinentClimate, ContinentRule, ContinentalRulesConfig } from '../types';
-import { Crosshair, Globe2, MapPin, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { Brush, Crosshair, Globe2, MapPin, Plus, Sparkles, Trash2 } from 'lucide-react';
 
 interface ContinentsPanelProps {
   worldSizeBlocks: number;
@@ -14,6 +14,7 @@ interface ContinentsPanelProps {
   busy: boolean;
   onApply: (rules: ContinentalRulesConfig, clearEdited: boolean) => Promise<void>;
   onTeleport: (wx: number, wz: number) => void;
+  onEditContinent: (c: ContinentRule) => void;
 }
 
 const CLIMATE_OPTIONS: { value: ContinentClimate; label: string }[] = [
@@ -73,6 +74,7 @@ export const ContinentsPanel: React.FC<ContinentsPanelProps> = ({
   busy,
   onApply,
   onTeleport,
+  onEditContinent,
 }) => {
   const [count, setCount] = useState(Math.max(1, rules.continents.length || 8));
   const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>('varied');
@@ -320,6 +322,26 @@ export const ContinentsPanel: React.FC<ContinentsPanelProps> = ({
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
+
+              {/* Studio Button: Draw Silhouette & Paint Noise Zones */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEditContinent(c);
+                }}
+                className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/50 text-amber-200 text-[11px] font-semibold flex items-center justify-between transition"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Brush className="w-3.5 h-3.5 text-amber-300" />
+                  Editar Formato &amp; Regiões
+                </span>
+                {(c.design_res ?? 0) > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-[9px] font-bold text-emerald-200 uppercase">
+                    Personalizado
+                  </span>
+                )}
+              </button>
 
               {/* Size Slider + Presets */}
               <div className="flex flex-col gap-1">

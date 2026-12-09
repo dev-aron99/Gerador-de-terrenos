@@ -17,6 +17,25 @@ export type ContinentClimate =
   | 'badlands'
   | 'cherry_highlands';
 
+export type TerrainZoneId = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface TerrainZoneMeta {
+  id: TerrainZoneId;
+  label: string;
+  color: string;
+  desc: string;
+}
+
+export const TERRAIN_ZONES: TerrainZoneMeta[] = [
+  { id: 0, label: 'Padrão (Auto)', color: '#64748b', desc: 'Relevo natural do continente' },
+  { id: 1, label: 'Planícies', color: '#84cc16', desc: 'Campos abertos e suaves' },
+  { id: 2, label: 'Montanhas', color: '#94a3b8', desc: 'Cordilheiras e picos altos' },
+  { id: 3, label: 'Cânions / Mesas', color: '#ea580c', desc: 'Platôs em degraus e desfiladeiros' },
+  { id: 4, label: 'Lençóis Maranhenses', color: '#fde047', desc: 'Dunas de areia + lagoas cristalinas' },
+  { id: 5, label: 'Colinas / Floresta', color: '#16a34a', desc: 'Colinas onduladas arborizadas' },
+  { id: 6, label: 'Vulcânico', color: '#dc2626', desc: 'Picos escuros escarpados' },
+];
+
 export interface ContinentRule {
   id: string;
   name: string;
@@ -28,6 +47,29 @@ export interface ContinentRule {
   coastline_roughness: number;
   max_elevation: number;
   climate: ContinentClimate;
+  design_res?: number;
+  mask_b64?: string | null;
+  zones_b64?: string | null;
+}
+
+export interface OreDistributionConfig {
+  coal: number;
+  copper: number;
+  iron: number;
+  gold: number;
+  redstone: number;
+  lapis: number;
+  diamond: number;
+  emerald: number;
+}
+
+export interface UndergroundConfig {
+  caves_enabled: boolean;
+  cave_density: number;
+  surface_openings: boolean;
+  lava_level: number;
+  ores_enabled: boolean;
+  ores: OreDistributionConfig;
 }
 
 export interface ContinentalRulesConfig {

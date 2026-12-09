@@ -1,6 +1,9 @@
-use crate::noise::hash2d;
+use crate::noise::{hash2d, noise3, splitmix64};
 use crate::terrain::{TileData, WorldInstance, block_to_tile_coord};
-use crate::types::{BiomeId, CHUNK_SIZE, CHUNKS_PER_TILE, ExportWorldRequest, MaterialId, TILE_SIZE};
+use crate::types::{
+    BiomeId, CHUNK_SIZE, CHUNKS_PER_TILE, ExportWorldRequest, MaterialId, TILE_SIZE,
+    UndergroundConfig,
+};
 use anyhow::Result;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -168,6 +171,24 @@ enum BlockKind {
     DarkOakLeaves,
     ShortGrass,
     Cactus,
+    Lava,
+    Tuff,
+    CoalOre,
+    DeepslateCoalOre,
+    CopperOre,
+    DeepslateCopperOre,
+    IronOre,
+    DeepslateIronOre,
+    GoldOre,
+    DeepslateGoldOre,
+    RedstoneOre,
+    DeepslateRedstoneOre,
+    LapisOre,
+    DeepslateLapisOre,
+    DiamondOre,
+    DeepslateDiamondOre,
+    EmeraldOre,
+    DeepslateEmeraldOre,
 }
 
 impl BlockKind {
@@ -212,6 +233,24 @@ impl BlockKind {
             Self::DarkOakLeaves => "minecraft:dark_oak_leaves",
             Self::ShortGrass => "minecraft:short_grass",
             Self::Cactus => "minecraft:cactus",
+            Self::Lava => "minecraft:lava",
+            Self::Tuff => "minecraft:tuff",
+            Self::CoalOre => "minecraft:coal_ore",
+            Self::DeepslateCoalOre => "minecraft:deepslate_coal_ore",
+            Self::CopperOre => "minecraft:copper_ore",
+            Self::DeepslateCopperOre => "minecraft:deepslate_copper_ore",
+            Self::IronOre => "minecraft:iron_ore",
+            Self::DeepslateIronOre => "minecraft:deepslate_iron_ore",
+            Self::GoldOre => "minecraft:gold_ore",
+            Self::DeepslateGoldOre => "minecraft:deepslate_gold_ore",
+            Self::RedstoneOre => "minecraft:redstone_ore",
+            Self::DeepslateRedstoneOre => "minecraft:deepslate_redstone_ore",
+            Self::LapisOre => "minecraft:lapis_ore",
+            Self::DeepslateLapisOre => "minecraft:deepslate_lapis_ore",
+            Self::DiamondOre => "minecraft:diamond_ore",
+            Self::DeepslateDiamondOre => "minecraft:deepslate_diamond_ore",
+            Self::EmeraldOre => "minecraft:emerald_ore",
+            Self::DeepslateEmeraldOre => "minecraft:deepslate_emerald_ore",
         }
     }
 }
@@ -255,6 +294,43 @@ fn tree_blocks_for_biome(biome: BiomeId) -> (BlockKind, BlockKind, i32) {
     }
 }
 
+fn place_ore_vein(
+    blocks: &mut [BlockKind],
+    world_min_y: i32,
+    world_max_y: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    vein_size: usize,
+    normal_ore: BlockKind,
+    deepslate_ore: BlockKind,
+    rng: &mut u64,
+) {
+    let mut x = cx;
+    let mut y = cy;
+    let mut z = cz;
+    for _ in 0..vein_size {
+        if x >= 0 && x < 16 && z >= 0 && z < 16 && y > world_min_y && y < world_max_y {
+            let y_off = (y - world_min_y) as usize;
+            let idx = (y_off * 16 + z as usize) * 16 + x as usize;
+            match blocks[idx] {
+                BlockKind::Stone => blocks[idx] = normal_ore,
+                BlockKind::Deepslate => blocks[idx] = deepslate_ore,
+                _ => {}
+            }
+        }
+        *rng = splitmix64(*rng);
+        match *rng % 6 {
+            0 => x += 1,
+            1 => x -= 1,
+            2 => y += 1,
+            3 => y -= 1,
+            4 => z += 1,
+            _ => z -= 1,
+        }
+    }
+}
+
 /// Build a single Minecraft 1.21+ chunk NBT payload.
 fn build_chunk_nbt(
     tile: &TileData,
@@ -264,6 +340,7 @@ fn build_chunk_nbt(
     world_max_y: i32,
     seed: u64,
     include_vegetation: bool,
+    underground: &UndergroundConfig,
 ) -> Vec<u8> {
     let chunk_wx = tile.tx * CHUNKS_PER_TILE as i32 + cx_local as i32;
     let chunk_wz = tile.tz * CHUNKS_PER_TILE as i32 + cz_local as i32;
@@ -278,6 +355,8 @@ fn build_chunk_nbt(
     // 16 x H x 16 column buffer indexed as ((y - min_y) * 16 + z) * 16 + x
     let mut blocks = vec![BlockKind::Air; CHUNK_SIZE * total_height * CHUNK_SIZE];
     let mut col_surface_y = vec![world_min_y; 256];
+    let mut col_solid_y = vec![world_min_y; 256];
+    let mut col_water_y = vec![world_min_y; 256];
     let mut col_biome = vec![BiomeId::Plains; 256];
 
     for lz in 0..CHUNK_SIZE {
@@ -294,6 +373,8 @@ fn build_chunk_nbt(
             let top_block = material_to_block(mat);
 
             col_surface_y[lz * 16 + lx] = surf_y.max(water_y);
+            col_solid_y[lz * 16 + lx] = surf_y;
+            col_water_y[lz * 16 + lx] = water_y;
             col_biome[lz * 16 + lx] = biome;
 
             let sub_block = match mat {
@@ -420,6 +501,158 @@ fn build_chunk_nbt(
         }
     }
 
+    // 1.5 Underground: 4x4x4 Trilinear 3D Caves + Deterministic Ore Veins
+    let max_solid_y = col_solid_y.iter().copied().max().unwrap_or(world_min_y);
+    if underground.caves_enabled && underground.cave_density > 0.01 && max_solid_y > world_min_y + 6 {
+        let cave_top_y = (max_solid_y - 1).min(world_max_y - 2);
+        let ny_coarse = ((cave_top_y - world_min_y) / 4 + 2).max(2) as usize;
+        let mut grid = vec![0.0_f32; 5 * 5 * ny_coarse];
+
+        let base_wx = chunk_wx * 16;
+        let base_wz = chunk_wz * 16;
+
+        for cy in 0..ny_coarse {
+            let wy = (world_min_y + (cy as i32) * 4) as f32;
+            let deep_bias = if wy < 28.0 { 0.14 } else { -0.08 * ((wy - 28.0) / 80.0).clamp(0.0, 1.5) };
+            for cz_c in 0..5 {
+                let wz = (base_wz + (cz_c as i32) * 4) as f32;
+                for cx_c in 0..5 {
+                    let wx = (base_wx + (cx_c as i32) * 4) as f32;
+                    let cheese = noise3(wx / 46.0, wy / 26.0, wz / 46.0, seed ^ 0xCA01) + deep_bias;
+                    let sp1 = noise3(wx / 32.0, wy / 22.0, wz / 32.0, seed ^ 0xCA02);
+                    let sp2 = noise3(wx / 32.0 + 73.1, wy / 22.0 - 41.7, wz / 32.0 + 19.4, seed ^ 0xCA03);
+                    let spaghetti = 1.0 - (sp1.abs() + sp2.abs()) * 1.15;
+                    grid[(cy * 5 + cz_c) * 5 + cx_c] = cheese.max(spaghetti);
+                }
+            }
+        }
+
+        let density = underground.cave_density.clamp(0.0, 1.0);
+        let threshold = 0.92 + (0.44 - 0.92) * density;
+
+        for lz in 0..CHUNK_SIZE {
+            let cz_c = lz / 4;
+            let fz = (lz % 4) as f32 * 0.25;
+            for lx in 0..CHUNK_SIZE {
+                let cx_c = lx / 4;
+                let fx = (lx % 4) as f32 * 0.25;
+                let col_idx = lz * 16 + lx;
+                let surf_y = col_solid_y[col_idx];
+                let water_y = col_water_y[col_idx];
+
+                // Protect ocean/lake beds and optional surface seal
+                let max_carve_y = if water_y > surf_y {
+                    surf_y - 5
+                } else if underground.surface_openings {
+                    surf_y - 1
+                } else {
+                    surf_y - 9
+                };
+
+                if max_carve_y <= world_min_y + 2 {
+                    continue;
+                }
+
+                for y in (world_min_y + 2)..=max_carve_y {
+                    let y_off = (y - world_min_y) as usize;
+                    let cy = y_off / 4;
+                    if cy + 1 >= ny_coarse {
+                        continue;
+                    }
+                    let fy = (y_off % 4) as f32 * 0.25;
+
+                    let idx000 = (cy * 5 + cz_c) * 5 + cx_c;
+                    let idx100 = idx000 + 1;
+                    let idx010 = idx000 + 5;
+                    let idx110 = idx010 + 1;
+                    let idx001 = idx000 + 25;
+                    let idx101 = idx001 + 1;
+                    let idx011 = idx001 + 5;
+                    let idx111 = idx011 + 1;
+
+                    let c00 = grid[idx000] + (grid[idx100] - grid[idx000]) * fx;
+                    let c10 = grid[idx010] + (grid[idx110] - grid[idx010]) * fx;
+                    let c01 = grid[idx001] + (grid[idx101] - grid[idx001]) * fx;
+                    let c11 = grid[idx011] + (grid[idx111] - grid[idx011]) * fx;
+
+                    let c0 = c00 + (c10 - c00) * fz;
+                    let c1 = c01 + (c11 - c01) * fz;
+                    let val = c0 + (c1 - c0) * fy;
+
+                    if val > threshold {
+                        let b_idx = (y_off * 16 + lz) * 16 + lx;
+                        blocks[b_idx] = if y <= underground.lava_level {
+                            BlockKind::Lava
+                        } else {
+                            BlockKind::Air
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    if underground.ores_enabled && max_solid_y > world_min_y + 8 {
+        let mut rng = hash2d(chunk_wx as i64, chunk_wz as i64, seed ^ 0x99FE);
+        fn next_range(rng: &mut u64, lo: i32, hi: i32) -> i32 {
+            *rng = splitmix64(*rng);
+            if hi <= lo {
+                lo
+            } else {
+                lo + (*rng % ((hi - lo) as u64)) as i32
+            }
+        }
+
+        let center_biome = col_biome[8 * 16 + 8];
+        let gold_mult = if center_biome == BiomeId::Badlands { 2.4 } else { 1.0 };
+        let em_mult = if matches!(
+            center_biome,
+            BiomeId::StonyPeaks | BiomeId::JaggedPeaks | BiomeId::FrozenPeaks | BiomeId::SnowySlopes | BiomeId::Meadow
+        ) {
+            2.2
+        } else {
+            0.35
+        };
+
+        let ore_specs: [(f32, i32, i32, usize, BlockKind, BlockKind); 9] = [
+            (underground.ores.coal * 14.0, 0, 220, 12, BlockKind::CoalOre, BlockKind::DeepslateCoalOre),
+            (underground.ores.copper * 11.0, -16, 112, 8, BlockKind::CopperOre, BlockKind::DeepslateCopperOre),
+            (underground.ores.iron * 13.0, -56, 180, 7, BlockKind::IronOre, BlockKind::DeepslateIronOre),
+            (underground.ores.gold * gold_mult * 5.0, -58, 48, 7, BlockKind::GoldOre, BlockKind::DeepslateGoldOre),
+            (underground.ores.redstone * 6.0, -60, 16, 6, BlockKind::RedstoneOre, BlockKind::DeepslateRedstoneOre),
+            (underground.ores.lapis * 3.5, -56, 40, 6, BlockKind::LapisOre, BlockKind::DeepslateLapisOre),
+            (underground.ores.diamond * 4.5, world_min_y + 3, 14, 5, BlockKind::DiamondOre, BlockKind::DeepslateDiamondOre),
+            (underground.ores.emerald * em_mult * 4.0, 20, 260, 2, BlockKind::EmeraldOre, BlockKind::DeepslateEmeraldOre),
+            (3.0, world_min_y + 4, 24, 14, BlockKind::Tuff, BlockKind::Tuff),
+        ];
+
+        for (count_f, min_oy, max_oy, size, norm_b, deep_b) in ore_specs {
+            let count = count_f.clamp(0.0, 60.0).round() as usize;
+            let y_lo = min_oy.max(world_min_y + 2);
+            let y_hi = max_oy.min(max_solid_y - 2);
+            if y_hi <= y_lo {
+                continue;
+            }
+            for _ in 0..count {
+                let ox = next_range(&mut rng, 0, 16);
+                let oz = next_range(&mut rng, 0, 16);
+                let oy = next_range(&mut rng, y_lo, y_hi + 1);
+                place_ore_vein(
+                    &mut blocks,
+                    world_min_y,
+                    world_max_y,
+                    ox,
+                    oy,
+                    oz,
+                    size,
+                    norm_b,
+                    deep_b,
+                    &mut rng,
+                );
+            }
+        }
+    }
+
     // Encode Chunk NBT
     let mut nbt = NbtWriter::new();
     nbt.begin_root("");
@@ -465,8 +698,8 @@ fn build_chunk_nbt(
             nbt.end_compound();
         } else {
             // Build block palette for this 16x16x16 section with O(1) lookup table
-            let mut palette: Vec<BlockKind> = Vec::with_capacity(8);
-            let mut pal_lookup = [u32::MAX; 64];
+            let mut palette: Vec<BlockKind> = Vec::with_capacity(12);
+            let mut pal_lookup = [u32::MAX; 128];
             let mut sec_indices = Vec::with_capacity(4096);
 
             for ly in 0..16 {
@@ -548,6 +781,7 @@ pub fn build_region_mca(
     world_max_y: i32,
     seed: u64,
     include_vegetation: bool,
+    underground: &UndergroundConfig,
 ) -> Result<Vec<u8>> {
     let chunks_compressed: Vec<Vec<u8>> = (0..(CHUNKS_PER_TILE * CHUNKS_PER_TILE))
         .into_par_iter()
@@ -562,6 +796,7 @@ pub fn build_region_mca(
                 world_max_y,
                 seed,
                 include_vegetation,
+                underground,
             );
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
             encoder.write_all(&nbt_bytes).unwrap();
@@ -768,6 +1003,7 @@ where
             cfg.max_y,
             cfg.seed,
             req.include_vegetation,
+            &req.underground,
         )?;
         zip.start_file(format!("{}/region/r.{}.{}.mca", prefix, tx, tz), opts)?;
         zip.write_all(&mca_bytes)?;
