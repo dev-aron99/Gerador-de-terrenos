@@ -100,6 +100,10 @@ pub enum BiomeId {
     SnowySlopes = 25,
     River = 26,
     FrozenRiver = 27,
+    VolcanicPeaks = 28,
+    LavaRiver = 29,
+    SulfurBasin = 30,
+    PaleGarden = 31,
 }
 
 impl BiomeId {
@@ -133,6 +137,10 @@ impl BiomeId {
             25 => Self::SnowySlopes,
             26 => Self::River,
             27 => Self::FrozenRiver,
+            28 => Self::VolcanicPeaks,
+            29 => Self::LavaRiver,
+            30 => Self::SulfurBasin,
+            31 => Self::PaleGarden,
             _ => Self::Plains,
         }
     }
@@ -168,6 +176,10 @@ impl BiomeId {
             "snowy_slopes" => Some(Self::SnowySlopes),
             "river" => Some(Self::River),
             "frozen_river" => Some(Self::FrozenRiver),
+            "volcanic_peaks" => Some(Self::VolcanicPeaks),
+            "lava_river" => Some(Self::LavaRiver),
+            "sulfur_basin" => Some(Self::SulfurBasin),
+            "pale_garden" => Some(Self::PaleGarden),
             _ => None,
         }
     }
@@ -202,6 +214,10 @@ impl BiomeId {
             Self::SnowySlopes => "minecraft:snowy_slopes",
             Self::River => "minecraft:river",
             Self::FrozenRiver => "minecraft:frozen_river",
+            Self::VolcanicPeaks => "minecraft:jagged_peaks",
+            Self::LavaRiver => "minecraft:stony_peaks",
+            Self::SulfurBasin => "minecraft:swamp",
+            Self::PaleGarden => "minecraft:pale_garden",
         }
     }
 
@@ -235,6 +251,10 @@ impl BiomeId {
             Self::SnowySlopes => [222, 232, 240],
             Self::River => [46, 115, 198],
             Self::FrozenRiver => [146, 189, 232],
+            Self::VolcanicPeaks => [48, 42, 46],
+            Self::LavaRiver => [242, 92, 18],
+            Self::SulfurBasin => [218, 198, 56],
+            Self::PaleGarden => [116, 126, 120],
         }
     }
 }
@@ -262,6 +282,15 @@ pub enum MaterialId {
     Terracotta = 17,
     MossBlock = 18,
     Mud = 19,
+    Basalt = 20,
+    Blackstone = 21,
+    MagmaBlock = 22,
+    Obsidian = 23,
+    Lava = 24,
+    SulfurCrust = 25,
+    YellowTerracotta = 26,
+    PaleMossBlock = 27,
+    Tuff = 28,
 }
 
 impl MaterialId {
@@ -287,6 +316,15 @@ impl MaterialId {
             17 => Self::Terracotta,
             18 => Self::MossBlock,
             19 => Self::Mud,
+            20 => Self::Basalt,
+            21 => Self::Blackstone,
+            22 => Self::MagmaBlock,
+            23 => Self::Obsidian,
+            24 => Self::Lava,
+            25 => Self::SulfurCrust,
+            26 => Self::YellowTerracotta,
+            27 => Self::PaleMossBlock,
+            28 => Self::Tuff,
             _ => Self::GrassBlock,
         }
     }
@@ -314,6 +352,15 @@ impl MaterialId {
             "terracotta" => Some(Self::Terracotta),
             "moss_block" => Some(Self::MossBlock),
             "mud" => Some(Self::Mud),
+            "basalt" => Some(Self::Basalt),
+            "blackstone" => Some(Self::Blackstone),
+            "magma_block" => Some(Self::MagmaBlock),
+            "obsidian" => Some(Self::Obsidian),
+            "lava" => Some(Self::Lava),
+            "sulfur_crust" | "yellow_concrete_powder" => Some(Self::SulfurCrust),
+            "yellow_terracotta" => Some(Self::YellowTerracotta),
+            "pale_moss_block" => Some(Self::PaleMossBlock),
+            "tuff" => Some(Self::Tuff),
             _ => None,
         }
     }
@@ -340,6 +387,15 @@ impl MaterialId {
             Self::Terracotta => "minecraft:terracotta",
             Self::MossBlock => "minecraft:moss_block",
             Self::Mud => "minecraft:mud",
+            Self::Basalt => "minecraft:basalt",
+            Self::Blackstone => "minecraft:blackstone",
+            Self::MagmaBlock => "minecraft:magma_block",
+            Self::Obsidian => "minecraft:obsidian",
+            Self::Lava => "minecraft:lava",
+            Self::SulfurCrust => "minecraft:yellow_concrete_powder",
+            Self::YellowTerracotta => "minecraft:yellow_terracotta",
+            Self::PaleMossBlock => "minecraft:pale_moss_block",
+            Self::Tuff => "minecraft:tuff",
         }
     }
 }
@@ -380,6 +436,20 @@ pub enum ContinentClimate {
     Tropical,
     Badlands,
     CherryHighlands,
+    Volcanic,
+    PaleValleys,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_river_depth() -> f32 {
+    5.0
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +457,7 @@ pub struct ContinentDesignBuffers {
     pub res: usize,
     pub mask: Vec<u8>,
     pub zones: Vec<u8>,
+    pub rivers: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,12 +473,22 @@ pub struct ContinentRule {
     pub max_elevation: f32,
     #[serde(default)]
     pub climate: ContinentClimate,
+    #[serde(default = "default_true")]
+    pub rivers_enabled: bool,
+    #[serde(default = "default_one_f32")]
+    pub river_density: f32,
+    #[serde(default = "default_one_f32")]
+    pub river_width: f32,
+    #[serde(default = "default_river_depth")]
+    pub river_depth: f32,
     #[serde(default)]
     pub design_res: u16,
     #[serde(default)]
     pub mask_b64: Option<String>,
     #[serde(default)]
     pub zones_b64: Option<String>,
+    #[serde(default)]
+    pub rivers_b64: Option<String>,
     #[serde(skip)]
     pub decoded: Option<Arc<ContinentDesignBuffers>>,
 }
@@ -426,7 +507,18 @@ impl ContinentRule {
                             .and_then(decode_b64)
                             .filter(|z| z.len() == expected)
                             .unwrap_or_else(|| vec![0_u8; expected]);
-                        self.decoded = Some(Arc::new(ContinentDesignBuffers { res, mask, zones }));
+                        let rivers = self
+                            .rivers_b64
+                            .as_deref()
+                            .and_then(decode_b64)
+                            .filter(|r| r.len() == expected)
+                            .unwrap_or_else(|| vec![0_u8; expected]);
+                        self.decoded = Some(Arc::new(ContinentDesignBuffers {
+                            res,
+                            mask,
+                            zones,
+                            rivers,
+                        }));
                         return;
                     }
                 }

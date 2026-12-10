@@ -25,6 +25,8 @@ const CLIMATE_OPTIONS: { value: ContinentClimate; label: string }[] = [
   { value: 'tropical', label: 'Tropical / Selva' },
   { value: 'badlands', label: 'Badlands / Mesa' },
   { value: 'cherry_highlands', label: 'Terras Altas / Cerejeiras' },
+  { value: 'volcanic', label: 'Vulcânico (Vulcões, Lava & Enxofre)' },
+  { value: 'pale_valleys', label: 'Vales Profundos (Pale Garden)' },
 ];
 
 const SIZE_PRESETS = [
@@ -128,6 +130,10 @@ export const ContinentsPanel: React.FC<ContinentsPanelProps> = ({
         coastline_roughness: 0.42,
         max_elevation: Math.min(worldMaxY - 20, 165 + ((i * 35) % 85)),
         climate: DEFAULT_CLIMATES[i % DEFAULT_CLIMATES.length],
+        rivers_enabled: true,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
       });
     }
 
@@ -160,6 +166,10 @@ export const ContinentsPanel: React.FC<ContinentsPanelProps> = ({
       coastline_roughness: 0.4,
       max_elevation: 185,
       climate: 'temperate',
+      rivers_enabled: true,
+      river_density: 1.0,
+      river_width: 1.0,
+      river_depth: 5.0,
     };
     setRules({
       ...rules,
@@ -421,6 +431,59 @@ export const ContinentsPanel: React.FC<ContinentsPanelProps> = ({
                     className="w-16 accent-emerald-400"
                   />
                 </label>
+              </div>
+
+              {/* Per-Continent Rivers */}
+              <div className="pt-1.5 border-t border-slate-800/80 flex flex-col gap-1.5 text-[10px]">
+                <label className="flex items-center justify-between cursor-pointer text-slate-300 font-medium">
+                  <span className="text-sky-300">Rios do Continente</span>
+                  <input
+                    type="checkbox"
+                    checked={c.rivers_enabled ?? true}
+                    onChange={(e) => updateOne(c.id, { rivers_enabled: e.target.checked })}
+                    className="accent-sky-400"
+                  />
+                </label>
+                {(c.rivers_enabled ?? true) && (
+                  <div className="grid grid-cols-3 gap-1.5 text-slate-400">
+                    <label className="flex flex-col gap-0.5">
+                      <span>Dens. {Number(c.river_density ?? 1.0).toFixed(1)}×</span>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={2.0}
+                        step={0.1}
+                        value={c.river_density ?? 1.0}
+                        onChange={(e) => updateOne(c.id, { river_density: Number(e.target.value) })}
+                        className="accent-sky-400"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span>Larg. {Number(c.river_width ?? 1.0).toFixed(1)}×</span>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={2.5}
+                        step={0.1}
+                        value={c.river_width ?? 1.0}
+                        onChange={(e) => updateOne(c.id, { river_width: Number(e.target.value) })}
+                        className="accent-sky-400"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span>Prof. {Math.round(c.river_depth ?? 5)}bl</span>
+                      <input
+                        type="range"
+                        min={2}
+                        max={18}
+                        step={1}
+                        value={c.river_depth ?? 5}
+                        onChange={(e) => updateOne(c.id, { river_depth: Number(e.target.value) })}
+                        className="accent-sky-400"
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
           );

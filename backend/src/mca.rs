@@ -189,6 +189,18 @@ enum BlockKind {
     DeepslateDiamondOre,
     EmeraldOre,
     DeepslateEmeraldOre,
+    Basalt,
+    Blackstone,
+    MagmaBlock,
+    Obsidian,
+    YellowTerracotta,
+    YellowConcretePowder,
+    PaleMossBlock,
+    PaleMossCarpet,
+    PaleHangingMoss,
+    PaleOakLog,
+    PaleOakLeaves,
+    ClosedEyeblossom,
 }
 
 impl BlockKind {
@@ -251,6 +263,18 @@ impl BlockKind {
             Self::DeepslateDiamondOre => "minecraft:deepslate_diamond_ore",
             Self::EmeraldOre => "minecraft:emerald_ore",
             Self::DeepslateEmeraldOre => "minecraft:deepslate_emerald_ore",
+            Self::Basalt => "minecraft:basalt",
+            Self::Blackstone => "minecraft:blackstone",
+            Self::MagmaBlock => "minecraft:magma_block",
+            Self::Obsidian => "minecraft:obsidian",
+            Self::YellowTerracotta => "minecraft:yellow_terracotta",
+            Self::YellowConcretePowder => "minecraft:yellow_concrete_powder",
+            Self::PaleMossBlock => "minecraft:pale_moss_block",
+            Self::PaleMossCarpet => "minecraft:pale_moss_carpet",
+            Self::PaleHangingMoss => "minecraft:pale_hanging_moss",
+            Self::PaleOakLog => "minecraft:pale_oak_log",
+            Self::PaleOakLeaves => "minecraft:pale_oak_leaves",
+            Self::ClosedEyeblossom => "minecraft:closed_eyeblossom",
         }
     }
 }
@@ -277,6 +301,15 @@ fn material_to_block(mat: MaterialId) -> BlockKind {
         MaterialId::Terracotta => BlockKind::Terracotta,
         MaterialId::MossBlock => BlockKind::MossBlock,
         MaterialId::Mud => BlockKind::Mud,
+        MaterialId::Basalt => BlockKind::Basalt,
+        MaterialId::Blackstone => BlockKind::Blackstone,
+        MaterialId::MagmaBlock => BlockKind::MagmaBlock,
+        MaterialId::Obsidian => BlockKind::Obsidian,
+        MaterialId::Lava => BlockKind::Lava,
+        MaterialId::SulfurCrust => BlockKind::YellowConcretePowder,
+        MaterialId::YellowTerracotta => BlockKind::YellowTerracotta,
+        MaterialId::PaleMossBlock => BlockKind::PaleMossBlock,
+        MaterialId::Tuff => BlockKind::Tuff,
     }
 }
 
@@ -290,6 +323,7 @@ fn tree_blocks_for_biome(biome: BiomeId) -> (BlockKind, BlockKind, i32) {
         BiomeId::Jungle | BiomeId::BambooJungle => (BlockKind::JungleLog, BlockKind::JungleLeaves, 9),
         BiomeId::Savanna => (BlockKind::AcaciaLog, BlockKind::AcaciaLeaves, 5),
         BiomeId::DarkForest => (BlockKind::DarkOakLog, BlockKind::DarkOakLeaves, 5),
+        BiomeId::PaleGarden => (BlockKind::PaleOakLog, BlockKind::PaleOakLeaves, 6),
         _ => (BlockKind::OakLog, BlockKind::OakLeaves, 5),
     }
 }
@@ -381,6 +415,13 @@ fn build_chunk_nbt(
                 MaterialId::Sand => BlockKind::Sand,
                 MaterialId::RedSand => BlockKind::RedSand,
                 MaterialId::Terracotta => BlockKind::Terracotta,
+                MaterialId::SulfurCrust | MaterialId::YellowTerracotta => BlockKind::YellowTerracotta,
+                MaterialId::Tuff => BlockKind::Tuff,
+                MaterialId::Basalt
+                | MaterialId::Blackstone
+                | MaterialId::Obsidian
+                | MaterialId::MagmaBlock
+                | MaterialId::Lava => BlockKind::Basalt,
                 MaterialId::Stone | MaterialId::Granite | MaterialId::Andesite | MaterialId::Diorite => {
                     BlockKind::Stone
                 }
@@ -404,10 +445,13 @@ fn build_chunk_nbt(
             }
 
             if water_y > surf_y {
-                let freeze = tile.temperatures[tidx] < 0.05;
+                let is_lava_fluid = biome == BiomeId::LavaRiver || mat == MaterialId::Lava;
+                let freeze = !is_lava_fluid && tile.temperatures[tidx] < 0.05;
                 for y in (surf_y + 1)..=water_y.min(world_max_y - 1) {
                     let y_off = (y - world_min_y) as usize;
-                    let b = if freeze && y == water_y {
+                    let b = if is_lava_fluid {
+                        BlockKind::Lava
+                    } else if freeze && y == water_y {
                         BlockKind::Ice
                     } else {
                         BlockKind::Water
@@ -425,6 +469,25 @@ fn build_chunk_nbt(
                         let y_off = (surf_y + dy - world_min_y) as usize;
                         blocks[(y_off * 16 + lz) * 16 + lx] = BlockKind::Cactus;
                     }
+                } else if biome == BiomeId::PaleGarden
+                    && matches!(mat, MaterialId::PaleMossBlock | MaterialId::GrassBlock)
+                    && surf_y + 1 < world_max_y
+                {
+                    let y_off = (surf_y + 1 - world_min_y) as usize;
+                    if h % 47 == 0 {
+                        blocks[(y_off * 16 + lz) * 16 + lx] = BlockKind::ClosedEyeblossom;
+                    } else if h % 9 == 0 {
+                        blocks[(y_off * 16 + lz) * 16 + lx] = BlockKind::PaleMossCarpet;
+                    }
+                } else if biome == BiomeId::SulfurBasin
+                    && (h % 180 == 0)
+                    && surf_y + 2 < world_max_y
+                {
+                    // Small steaming sulfur/basalt fumarole chimney
+                    let y1 = (surf_y + 1 - world_min_y) as usize;
+                    let y2 = (surf_y + 2 - world_min_y) as usize;
+                    blocks[(y1 * 16 + lz) * 16 + lx] = BlockKind::Basalt;
+                    blocks[(y2 * 16 + lz) * 16 + lx] = BlockKind::MagmaBlock;
                 } else if veg > 25 && mat == MaterialId::GrassBlock && (h % 24 == 0) && surf_y + 1 < world_max_y {
                     let y_off = (surf_y + 1 - world_min_y) as usize;
                     blocks[(y_off * 16 + lz) * 16 + lx] = BlockKind::ShortGrass;
@@ -448,7 +511,11 @@ fn build_chunk_nbt(
                 let mat = MaterialId::from_u8(tile.materials[tidx]);
                 if !matches!(
                     mat,
-                    MaterialId::GrassBlock | MaterialId::Podzol | MaterialId::SnowBlock | MaterialId::Mud
+                    MaterialId::GrassBlock
+                        | MaterialId::Podzol
+                        | MaterialId::SnowBlock
+                        | MaterialId::Mud
+                        | MaterialId::PaleMossBlock
                 ) {
                     continue;
                 }
@@ -490,6 +557,19 @@ fn build_chunk_nbt(
                                     let b_idx = (y_off * 16 + nz as usize) * 16 + nx as usize;
                                     if blocks[b_idx] == BlockKind::Air {
                                         blocks[b_idx] = leaves;
+                                    }
+                                    if biome == BiomeId::PaleGarden && dy == -2 && (dx.abs() == 2 || dz.abs() == 2) {
+                                        let hang_len = 1 + ((h.wrapping_add((dx + dz + 9) as u64)) % 2) as i32;
+                                        for hy in 1..=hang_len {
+                                            let py = cy - hy;
+                                            if py > surf_y + 1 && py >= world_min_y {
+                                                let p_off = (py - world_min_y) as usize;
+                                                let h_idx = (p_off * 16 + nz as usize) * 16 + nx as usize;
+                                                if blocks[h_idx] == BlockKind::Air {
+                                                    blocks[h_idx] = BlockKind::PaleHangingMoss;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -15,9 +15,11 @@ export type ContinentClimate =
   | 'desert'
   | 'tropical'
   | 'badlands'
-  | 'cherry_highlands';
+  | 'cherry_highlands'
+  | 'volcanic'
+  | 'pale_valleys';
 
-export type TerrainZoneId = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export type TerrainZoneId = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 export interface TerrainZoneMeta {
   id: TerrainZoneId;
@@ -33,7 +35,9 @@ export const TERRAIN_ZONES: TerrainZoneMeta[] = [
   { id: 3, label: 'Cânions / Mesas', color: '#ea580c', desc: 'Platôs em degraus e desfiladeiros' },
   { id: 4, label: 'Lençóis Maranhenses', color: '#fde047', desc: 'Dunas de areia + lagoas cristalinas' },
   { id: 5, label: 'Colinas / Floresta', color: '#16a34a', desc: 'Colinas onduladas arborizadas' },
-  { id: 6, label: 'Vulcânico', color: '#dc2626', desc: 'Picos escuros escarpados' },
+  { id: 6, label: 'Vulcânico', color: '#dc2626', desc: 'Grandes vulcões, crateras, rios e lagos de lava' },
+  { id: 7, label: 'Vale de Enxofre', color: '#eab308', desc: 'Fundo de vale profundo com enxofre e fontes termais' },
+  { id: 8, label: 'Vale Pale Garden', color: '#94a3b8', desc: 'Fundo de vale profundo sombrio com Pale Oak' },
 ];
 
 export interface ContinentRule {
@@ -47,9 +51,14 @@ export interface ContinentRule {
   coastline_roughness: number;
   max_elevation: number;
   climate: ContinentClimate;
+  rivers_enabled?: boolean;
+  river_density?: number;
+  river_width?: number;
+  river_depth?: number;
   design_res?: number;
   mask_b64?: string | null;
   zones_b64?: string | null;
+  rivers_b64?: string | null;
 }
 
 export interface OreDistributionConfig {
@@ -258,6 +267,10 @@ export const BIOMES: BiomeMeta[] = [
   { id: 25, key: 'snowy_slopes', label: 'Encostas Nevadas', rgb: [222, 232, 240] },
   { id: 26, key: 'river', label: 'Rio', rgb: [46, 115, 198] },
   { id: 27, key: 'frozen_river', label: 'Rio Congelado', rgb: [146, 189, 232] },
+  { id: 28, key: 'volcanic_peaks', label: 'Picos Vulcânicos', rgb: [48, 42, 46] },
+  { id: 29, key: 'lava_river', label: 'Rio / Lago de Lava', rgb: [242, 92, 18] },
+  { id: 30, key: 'sulfur_basin', label: 'Vale de Enxofre', rgb: [218, 198, 56] },
+  { id: 31, key: 'pale_garden', label: 'Pale Garden', rgb: [116, 126, 120] },
 ];
 
 export const MATERIALS = [
@@ -276,4 +289,13 @@ export const MATERIALS = [
   { key: 'terracotta', label: 'Terracota' },
   { key: 'moss_block', label: 'Musgo' },
   { key: 'mud', label: 'Lama' },
+  { key: 'basalt', label: 'Basalto' },
+  { key: 'blackstone', label: 'Pedra-Negra (Blackstone)' },
+  { key: 'magma_block', label: 'Magma' },
+  { key: 'obsidian', label: 'Obsidiana' },
+  { key: 'lava', label: 'Lava' },
+  { key: 'sulfur_crust', label: 'Crosta de Enxofre' },
+  { key: 'yellow_terracotta', label: 'Terracota Amarela' },
+  { key: 'pale_moss_block', label: 'Musgo Pálido' },
+  { key: 'tuff', label: 'Tufo (Tuff)' },
 ];

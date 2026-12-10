@@ -7,6 +7,7 @@ import {
 import {
   Brush,
   Compass,
+  Droplets,
   Eraser,
   Layers,
   Mountain,
@@ -28,7 +29,7 @@ interface ContinentStudioModalProps {
   onSave: (updated: ContinentRule, dive3d: boolean) => Promise<void>;
 }
 
-type StudioTool = 'land' | 'ocean' | 'zone';
+type StudioTool = 'land' | 'ocean' | 'river' | 'zone';
 
 function uint8ToBase64(arr: Uint8Array): string {
   let bin = '';
@@ -161,14 +162,17 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     if ((continent.design_res ?? 0) === DESIGN_RES && continent.mask_b64) {
       const m = base64ToUint8(continent.mask_b64, len);
       const z = base64ToUint8(continent.zones_b64, len) ?? new Uint8Array(len);
-      if (m) return { mask: m, zones: z };
+      const r = base64ToUint8(continent.rivers_b64, len) ?? new Uint8Array(len);
+      if (m) return { mask: m, zones: z, rivers: r };
     }
-    return makeOrganicSeed(continent.id + continent.name);
+    const seeded = makeOrganicSeed(continent.id + continent.name);
+    return { ...seeded, rivers: new Uint8Array(len) };
   }, [continent]);
 
   const maskRef = useRef<Uint8Array>(new Uint8Array(initialBuffers.mask));
   const zonesRef = useRef<Uint8Array>(new Uint8Array(initialBuffers.zones));
-  const historyRef = useRef<{ mask: Uint8Array; zones: Uint8Array }[]>([]);
+  const riversRef = useRef<Uint8Array>(new Uint8Array(initialBuffers.rivers));
+  const historyRef = useRef<{ mask: Uint8Array; zones: Uint8Array; rivers: Uint8Array }[]>([]);
   const [historyLen, setHistoryLen] = useState(0);
 
   const [name, setName] = useState(continent.name);
@@ -219,6 +223,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     const snap = {
       mask: new Uint8Array(maskRef.current),
       zones: new Uint8Array(zonesRef.current),
+      rivers: new Uint8Array(riversRef.current),
     };
     const arr = historyRef.current;
     arr.push(snap);
@@ -232,6 +237,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     if (!prev) return;
     maskRef.current = prev.mask;
     zonesRef.current = prev.zones;
+    riversRef.current = prev.rivers;
     setHistoryLen(arr.length);
     setRenderTick((t) => t + 1);
   }, []);
@@ -252,12 +258,14 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     const data = img.data;
     const mask = maskRef.current;
     const zones = zonesRef.current;
+    const rivers = riversRef.current;
 
     for (let gy = 0; gy < DESIGN_RES; gy++) {
       for (let gx = 0; gx < DESIGN_RES; gx++) {
         const idx = gy * DESIGN_RES + gx;
         const m = mask[idx];
         const z = zones[idx];
+        const rv = rivers[idx];
         const p = idx * 4;
 
         if (m <= 8) {
@@ -283,6 +291,15 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
             r = r * (1 - blend) + zr * shade * blend;
             g = g * (1 - blend) + zg * shade * blend;
             b = b * (1 - blend) + zb * shade * blend;
+          }
+
+          if (rv > 24) {
+            const rt = Math.min(1, rv / 210);
+            const [rr, rg, rb] =
+              z === 6 ? [251, 146, 60] : z === 7 ? [163, 230, 53] : [56, 189, 248];
+            r = r * (1 - rt) + rr * rt;
+            g = g * (1 - rt) + rg * rt;
+            b = b * (1 - rt) + rb * rt;
           }
 
           // Subtle coastline rim highlight
@@ -347,9 +364,11 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
       ctx.strokeStyle =
         tool === 'ocean'
           ? 'rgba(56, 189, 248, 0.95)'
-          : tool === 'land'
-            ? 'rgba(52, 211, 153, 0.95)'
-            : 'rgba(251, 191, 36, 0.95)';
+          : tool === 'river'
+            ? 'rgba(14, 165, 233, 0.95)'
+            : tool === 'land'
+              ? 'rgba(52, 211, 153, 0.95)'
+              : 'rgba(251, 191, 36, 0.95)';
       ctx.lineWidth = 1.75;
       ctx.beginPath();
       ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
@@ -365,6 +384,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     (gx: number, gz: number) => {
       const mask = maskRef.current;
       const zones = zonesRef.current;
+      const rivers = riversRef.current;
       const r = Math.max(1, brushRadius);
       const rSq = r * r;
       const minX = Math.max(0, Math.floor(gx - r));
@@ -398,6 +418,12 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
             mask[idx] = next;
             if (next <= 8) {
               zones[idx] = 0;
+              rivers[idx] = 0;
+            }
+          } else if (tool === 'river') {
+            if (mask[idx] > 10 && norm <= 0.9) {
+              const target = Math.round(255 * Math.max(smooth, 0.35));
+              rivers[idx] = Math.max(rivers[idx], target);
             }
           } else if (tool === 'zone') {
             // Paint terrain zone only inside existing land silhouette
@@ -473,6 +499,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     } else if (shape === 'clear') {
       maskRef.current = new Uint8Array(len);
       zonesRef.current = new Uint8Array(len);
+      riversRef.current = new Uint8Array(len);
     }
     setRenderTick((t) => t + 1);
   };
@@ -485,6 +512,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
         design_res: 0,
         mask_b64: null,
         zones_b64: null,
+        rivers_b64: null,
       };
     }
     return {
@@ -493,6 +521,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
       design_res: DESIGN_RES,
       mask_b64: uint8ToBase64(maskRef.current),
       zones_b64: uint8ToBase64(zonesRef.current),
+      rivers_b64: uint8ToBase64(riversRef.current),
     };
   };
 
@@ -545,13 +574,13 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
           <div className="flex flex-col gap-3">
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Waves className="w-3.5 h-3.5 text-cyan-400" /> 1. Desenhar Silhueta
+                <Waves className="w-3.5 h-3.5 text-cyan-400" /> 1. Desenhar Silhueta &amp; Rios
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   onClick={() => setTool('land')}
-                  className={`flex items-center justify-center gap-1.5 py-2 rounded-md border text-xs font-semibold transition ${
+                  className={`flex items-center justify-center gap-1 py-2 rounded-md border text-[11px] font-semibold transition ${
                     tool === 'land'
                       ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
                       : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
@@ -562,7 +591,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setTool('ocean')}
-                  className={`flex items-center justify-center gap-1.5 py-2 rounded-md border text-xs font-semibold transition ${
+                  className={`flex items-center justify-center gap-1 py-2 rounded-md border text-[11px] font-semibold transition ${
                     tool === 'ocean'
                       ? 'bg-sky-500/20 border-sky-400 text-sky-200'
                       : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
@@ -570,7 +599,29 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
                 >
                   <Eraser className="w-3.5 h-3.5" /> Oceano -
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setTool('river')}
+                  className={`flex items-center justify-center gap-1 py-2 rounded-md border text-[11px] font-semibold transition ${
+                    tool === 'river'
+                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <Droplets className="w-3.5 h-3.5" /> Rio
+                </button>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  pushHistory();
+                  riversRef.current = new Uint8Array(DESIGN_RES * DESIGN_RES);
+                  setRenderTick((t) => t + 1);
+                }}
+                className="py-1 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] text-sky-300"
+              >
+                Limpar Rios Pintados
+              </button>
             </div>
 
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2.5">

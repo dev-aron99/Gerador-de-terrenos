@@ -548,14 +548,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
         let rgb: [number, number, number] = [0.5, 0.5, 0.5];
         if (viewLayer === 'biome') {
-          const b = BIOMES[biomes[idx]] ?? BIOMES[5];
+          const bId = biomes[idx];
+          const b = BIOMES[bId] ?? BIOMES[5];
           rgb = [b.rgb[0] / 255, b.rgb[1] / 255, b.rgb[2] / 255];
           const hx0 = gx > 0 ? heights[idx - 1] : h;
           const hx1 = gx + 1 < width ? heights[idx + 1] : h;
           const hz0 = gz > 0 ? heights[idx - width] : h;
           const hz1 = gz + 1 < depth ? heights[idx + width] : h;
           const slope = Math.hypot((hx1 - hx0) / (2 * step), (hz1 - hz0) / (2 * step));
-          if (slope > 1.0 && h > grid.sea_level + 2) {
+          if (slope > 1.0 && h > grid.sea_level + 2 && bId !== 29 && bId !== 30) {
             const rockBlend = Math.min(0.85, (slope - 1.0) * 0.7);
             rgb = [
               rgb[0] * (1 - rockBlend) + 0.44 * rockBlend,
@@ -721,6 +722,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           else if (bId === 10) c = new THREE.Color('#214521');
           else if (bId === 18 || bId === 19) c = new THREE.Color('#279628');
           else if (bId === 16) c = new THREE.Color('#7b8a34');
+          else if (bId === 31) c = new THREE.Color('#96a09a');
 
           treePlacements.push({
             x: wx,

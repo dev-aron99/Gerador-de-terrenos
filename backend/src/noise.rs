@@ -161,12 +161,24 @@ pub fn simplex2(x: f32, z: f32, seed: u64) -> f32 {
     (45.0 * (n0 + n1 + n2)).clamp(-1.0, 1.0)
 }
 
-/// 2D Worley / Voronoi cellular noise (F2 - F1 ridge or F1 cell distance) mapped to [-1.0, 1.0].
-pub fn voronoi2(x: f32, z: f32, seed: u64) -> f32 {
+/// Deterministic 64-bit FNV-1a hash for string identifiers (e.g. continent IDs).
+#[inline]
+pub fn hash_str_u64(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    splitmix64(h)
+}
+
+/// 2D Worley / Voronoi cell metrics: returns `(f1_dist, f2_minus_f1, closest_cell_hash)`.
+pub fn voronoi_cell(x: f32, z: f32, seed: u64) -> (f32, f32, u64) {
     let xi = x.floor() as i64;
     let zi = z.floor() as i64;
     let mut f1 = 1e9_f32;
     let mut f2 = 1e9_f32;
+    let mut best_h = 0_u64;
 
     for dz in -1..=1 {
         for dx in -1..=1 {
@@ -181,13 +193,20 @@ pub fn voronoi2(x: f32, z: f32, seed: u64) -> f32 {
             if dist < f1 {
                 f2 = f1;
                 f1 = dist;
+                best_h = h;
             } else if dist < f2 {
                 f2 = dist;
             }
         }
     }
 
-    ((f2 - f1) * 1.4 - 0.6).clamp(-1.0, 1.0)
+    (f1, (f2 - f1).max(0.0), best_h)
+}
+
+/// 2D Worley / Voronoi cellular noise (F2 - F1 ridge or F1 cell distance) mapped to [-1.0, 1.0].
+pub fn voronoi2(x: f32, z: f32, seed: u64) -> f32 {
+    let (_f1, edge, _h) = voronoi_cell(x, z, seed);
+    (edge * 1.4 - 0.6).clamp(-1.0, 1.0)
 }
 
 /// Evaluate organic fractal noise stack according to `NoiseOpSpec`, returning world height delta/value.
@@ -297,6 +316,65 @@ pub struct ColumnSample {
     pub water_level: f32,
 }
 
+/// Evaluates giant volcano cones with summit lava craters and wide inter-volcano lava lakes.
+/// Returns `(terrain_height, lava_surface_y, in_crater, in_lava_lake)`.
+#[allow(clippy::too_many_arguments)]
+fn eval_volcanic_column(
+    x: f32,
+    z: f32,
+    sea: f32,
+    max_gain: f32,
+    interior_plateau: f32,
+    coastal_ramp: f32,
+    c_seed: u64,
+    detail: f32,
+) -> (f32, Option<f32>, bool, bool) {
+    let (f1, _edge, chash) = voronoi_cell(x / 420.0, z / 420.0, c_seed ^ 0x85A);
+    let ribs = ridged_fbm(x / 105.0, z / 105.0, c_seed ^ 0x85B, 4);
+    let basal_crag = (1.0 - simplex2(x / 135.0, z / 135.0, c_seed ^ 0x851).abs()).powf(1.3);
+
+    let is_volcano_cell = (chash % 3) != 0;
+    let peak_scale = 0.62 + 0.34 * (((chash >> 8) % 100) as f32 / 100.0);
+    let cone = if is_volcano_cell {
+        (1.0 - smoothstep(0.05, 0.56, f1)).powf(1.30)
+    } else {
+        0.0
+    };
+
+    let flank_ribs = ribs * (0.14 + cone * 0.22) * max_gain * 0.38;
+    let peak_h = interior_plateau * (max_gain * peak_scale) * cone + interior_plateau * flank_ribs * cone;
+
+    let mut height = sea + coastal_ramp + interior_plateau * (14.0 + basal_crag * 22.0 + detail * 4.0) + peak_h;
+    let mut lava_surface_y = None;
+    let mut in_crater = false;
+    let mut in_lava_lake = false;
+
+    // Summit caldera & bubbling lava crater on tall volcanoes
+    if is_volcano_cell && interior_plateau > 0.42 && f1 < 0.145 {
+        let crater_drop = (1.0 - smoothstep(0.04, 0.125, f1)) * 22.0;
+        let rim_boost = smoothstep(0.095, 0.13, f1) * (1.0 - smoothstep(0.13, 0.165, f1)) * 6.0;
+        height = height + rim_boost - crater_drop;
+        if f1 < 0.088 {
+            in_crater = true;
+            lava_surface_y = Some(height + 4.5);
+        }
+    } else if interior_plateau > 0.28 && peak_h < 22.0 {
+        // Large inter-volcano lava lakes occupying low basalt basins
+        let lake_n = fbm_simplex(x / 360.0, z / 360.0, c_seed ^ 0x85C, 3, 2.0, 0.5);
+        if lake_n < -0.16 {
+            let deep_t = smoothstep(-0.16, -0.45, lake_n);
+            let basin_bed = sea + 0.5 - deep_t * 3.8 + detail * 0.8;
+            height = lerp(height, basin_bed, smoothstep(-0.16, -0.26, lake_n));
+            if lake_n < -0.20 {
+                in_lava_lake = true;
+                lava_surface_y = Some(sea + 3.0);
+            }
+        }
+    }
+
+    (height, lava_surface_y, in_crater, in_lava_lake)
+}
+
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if edge1 <= edge0 {
@@ -342,24 +420,26 @@ pub fn sample_macro_column(
     );
     let detail = fbm_simplex(x / 180.0, z / 180.0, seed ^ 0x303, 4, 2.1, 0.48);
 
-    // River carving using absolute noise zero-crossing
-    let river_val = fbm_simplex(
-        (x + warp_x * 0.7) / 1450.0,
-        (z + warp_z * 0.7) / 1450.0,
-        seed ^ 0x404,
-        3,
-        2.0,
-        0.5,
-    )
-    .abs();
-    let river_factor = (1.0 - (river_val / 0.036).min(1.0)).powf(2.0);
-
     let sea = sea_level as f32;
     let mut height;
     let mut on_land = cont > -0.04;
     let mut best_continent: Option<(&ContinentRule, f32)> = None;
-    let mut zone_weights = [0.0_f32; 7];
+    let mut zone_weights = [0.0_f32; 9];
     let mut has_custom_zones = false;
+    let mut manual_river = 0.0_f32;
+    let mut c_seed = seed;
+
+    // Special surface / valley / volcanic context tracked across continental & zone evaluation
+    let mut volcanic_weight = 0.0_f32;
+    let mut volc_lava_y: Option<f32> = None;
+    let mut in_sulfur_floor = false;
+    let mut in_pale_floor = false;
+    let mut in_deep_valley_wall = false;
+    let mut deep_sulfur_w = 0.0_f32;
+    let mut deep_pale_w = 0.0_f32;
+    let mut max_gain_ctx = cfg.base_amplitude.max(40.0);
+    let mut interior_plateau_ctx = 1.0_f32;
+    let mut best_land_ctx = 1.0_f32;
 
     if continental_rules.enabled && !continental_rules.continents.is_empty() {
         let mut best_land = 0.0_f32;
@@ -385,7 +465,7 @@ pub fn sample_macro_column(
             let radial_d = (rx * rx + rz * rz).sqrt();
 
             let (land_i, dist_metric, w_rx, w_rz) = if let Some(design) = &c.decoded {
-                // Custom drawn silhouette: bilinearly sample 96x96 local mask with organic coastline warp
+                // Custom drawn silhouette: bilinearly sample local mask with organic coastline warp
                 let wrx = rx + coast_n1 * rough * 0.09 + coast_n2 * rough * 0.04;
                 let wrz = rz + coast_n2 * rough * 0.09 - coast_n1 * rough * 0.04;
                 let u = ((wrx + 1.0) * 0.5) * (design.res - 1) as f32;
@@ -429,18 +509,22 @@ pub fn sample_macro_column(
         } else {
             let (c, w_rx, w_rz) = winner.unwrap();
             best_continent = Some((c, best_land));
+            best_land_ctx = best_land;
             on_land = best_land > 0.14;
+            c_seed = seed ^ hash_str_u64(&c.id);
 
             let max_gain = (c.max_elevation.min((max_y - 4) as f32) - sea).max(16.0);
+            max_gain_ctx = max_gain;
             let rolling = (0.5 + detail * 0.5).clamp(0.0, 1.0);
             let interior_plateau = smoothstep(0.10, 0.55, best_land);
+            interior_plateau_ctx = interior_plateau;
             let mountain_mask = smoothstep(0.32, 0.85, best_land);
             let inland_hills = interior_plateau * (0.14 * max_gain + rolling * 0.18 * max_gain);
             let peaks = ridges.powf(1.55) * mountain_mask * (max_gain * 0.68);
             let coastal_ramp = smoothstep(0.0, 0.25, best_land) * 6.0 - (1.0 - smoothstep(0.0, 0.18, best_land)) * 6.0;
             let auto_h = sea + coastal_ramp + inland_hills + peaks + detail * 6.0;
 
-            // Sample bilinear 4-corner terrain zone weights if this continent has a custom studio design
+            // Sample bilinear 4-corner terrain zone weights and painted river mask
             if let Some(design) = &c.decoded {
                 let u = ((w_rx + 1.0) * 0.5 * (design.res - 1) as f32).clamp(0.0, (design.res - 1) as f32);
                 let v = ((w_rz + 1.0) * 0.5 * (design.res - 1) as f32).clamp(0.0, (design.res - 1) as f32);
@@ -456,88 +540,182 @@ pub fn sample_macro_column(
                     (design.zones[(z0 + 1) * r + x0 + 1] as usize, tx * tz),
                 ];
                 for &(zid, w) in &corners {
-                    let clamped_id = if zid < 7 { zid } else { 0 };
+                    let clamped_id = if zid < 9 { zid } else { 0 };
                     zone_weights[clamped_id] += w;
                 }
+                let r00 = design.rivers[z0 * r + x0] as f32 / 255.0;
+                let r10 = design.rivers[z0 * r + x0 + 1] as f32 / 255.0;
+                let r01 = design.rivers[(z0 + 1) * r + x0] as f32 / 255.0;
+                let r11 = design.rivers[(z0 + 1) * r + x0 + 1] as f32 / 255.0;
+                manual_river = lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), tz);
                 has_custom_zones = zone_weights[1..].iter().any(|&w| w > 0.01);
             } else {
                 zone_weights[0] = 1.0;
             }
 
-            if !has_custom_zones {
-                height = auto_h;
-            } else {
-                let mut blended_h = 0.0_f32;
-                let mut total_w = 0.0_f32;
+            // Climate-driven effective zone weights when zone 0 (Auto) is present
+            let mut eff_volc_w = zone_weights[6];
+            let mut eff_pale_val_w = 0.0_f32;
+            let mut eff_auto_w = zone_weights[0];
+            if c.climate == ContinentClimate::Volcanic && eff_auto_w > 0.01 {
+                eff_volc_w += eff_auto_w;
+                eff_auto_w = 0.0;
+            } else if c.climate == ContinentClimate::PaleValleys && eff_auto_w > 0.01 {
+                eff_pale_val_w = eff_auto_w;
+                eff_auto_w = 0.0;
+            }
 
-                // 0: Auto
-                if zone_weights[0] > 0.01 {
-                    blended_h += auto_h * zone_weights[0];
-                    total_w += zone_weights[0];
-                }
-                // 1: Plains (gentle rolling meadows)
-                if zone_weights[1] > 0.01 {
-                    let plains_h = sea + coastal_ramp + interior_plateau * 9.0 + detail * 6.5;
-                    blended_h += plains_h * zone_weights[1];
-                    total_w += zone_weights[1];
-                }
-                // 2: Mountains (tall Musgrave ridges)
-                if zone_weights[2] > 0.01 {
-                    let m_ridges = ridged_fbm(x / 320.0, z / 320.0, seed ^ 0x812, 5);
-                    let mtn_h = sea + coastal_ramp + interior_plateau * (max_gain * 0.25) + m_ridges.powf(1.35) * (max_gain * 0.85) + detail * 7.0;
-                    blended_h += mtn_h * zone_weights[2];
-                    total_w += zone_weights[2];
-                }
-                // 3: Canyons (stepped mesas + meandering steep chasms)
-                if zone_weights[3] > 0.01 {
-                    let plateau_raw = (fbm_simplex(x / 460.0, z / 460.0, seed ^ 0x823, 3, 2.0, 0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let steps = 5.0_f32;
-                    let s_scaled = plateau_raw * steps;
-                    let s_fl = s_scaled.floor();
-                    let s_f = s_scaled - s_fl;
-                    let terraced = (s_fl + s_f * s_f * (3.0 - 2.0 * s_f)) / steps;
-                    let canyon_warp = simplex2(x / 300.0, z / 300.0, seed ^ 0x824) * 95.0;
-                    let chasm_n = fbm_simplex((x + canyon_warp) / 420.0, (z - canyon_warp) / 420.0, seed ^ 0x825, 3, 2.0, 0.5).abs();
-                    let chasm_cut = 1.0 - smoothstep(0.02, 0.16, chasm_n);
-                    let mesa_h = sea + 36.0 + terraced * (max_gain * 0.42) + detail * 2.5;
-                    let canyon_floor = sea + 4.0 + detail * 2.5;
-                    let canyon_h = lerp(mesa_h, canyon_floor, chasm_cut * 0.92);
-                    let final_canyon = lerp(sea + coastal_ramp, canyon_h, interior_plateau);
-                    blended_h += final_canyon * zone_weights[3];
-                    total_w += zone_weights[3];
-                }
-                // 4: Lençóis Maranhenses (directional wind-warped barchan sand dunes + interdune turquoise lagoons)
-                if zone_weights[4] > 0.01 {
-                    let ang = 0.56_f32; // ~32 deg wind axis
-                    let wx_d = x * ang.cos() - z * ang.sin();
-                    let wz_d = x * ang.sin() + z * ang.cos();
-                    let dune_warp = simplex2(wx_d / 160.0, wz_d / 160.0, seed ^ 0x831) * 1.45
-                        + simplex2(wx_d / 55.0, wz_d / 55.0, seed ^ 0x832) * 0.42;
-                    let cross = simplex2(wx_d / 280.0 + 9.2, wz_d / 140.0 - 4.5, seed ^ 0x833) * 0.5 + 0.5;
-                    let wave = ((wx_d / 26.0 + dune_warp).sin() * 0.5 + 0.5).powf(1.3);
-                    // Crest rises up to +16 blocks; interdune troughs dip to sea - 2.6 for crystal lagoons
-                    let dune_raw = sea - 2.6 + wave * (14.5 + cross * 5.0);
-                    let lencois_h = lerp(sea + coastal_ramp * 0.4, dune_raw, smoothstep(0.05, 0.35, best_land));
-                    blended_h += lencois_h * zone_weights[4];
-                    total_w += zone_weights[4];
-                }
-                // 5: Hills (velvety Swiss rolling hills & forests)
-                if zone_weights[5] > 0.01 {
-                    let hill_n = fbm_simplex(x / 240.0, z / 240.0, seed ^ 0x841, 4, 2.0, 0.48);
-                    let hills_h = sea + coastal_ramp + interior_plateau * (22.0 + hill_n * 24.0) + detail * 6.0;
-                    blended_h += hills_h * zone_weights[5];
-                    total_w += zone_weights[5];
-                }
-                // 6: Volcanic (sharp craggy Voronoi/ridged peaks)
-                if zone_weights[6] > 0.01 {
-                    let v_crag = (1.0 - simplex2(x / 140.0, z / 140.0, seed ^ 0x851).abs()).powf(1.4);
-                    let v_vor = (voronoi2(x / 190.0, z / 190.0, seed ^ 0x852) * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let volc_h = sea + coastal_ramp + interior_plateau * (26.0 + (v_crag * 0.55 + v_vor * 0.45) * max_gain * 0.85);
-                    blended_h += volc_h * zone_weights[6];
-                    total_w += zone_weights[6];
-                }
+            let mut blended_h = 0.0_f32;
+            let mut total_w = 0.0_f32;
 
-                height = if total_w > 0.0 { blended_h / total_w } else { auto_h };
+            // 0: Auto
+            if eff_auto_w > 0.01 {
+                blended_h += auto_h * eff_auto_w;
+                total_w += eff_auto_w;
+            }
+            // PaleValleys climate: high plateaus & ridges incised by deep Pale Garden valleys
+            if eff_pale_val_w > 0.01 {
+                let vw_x = simplex2(x / 240.0, z / 240.0, c_seed ^ 0x901) * 85.0;
+                let vw_z = simplex2(x / 240.0 + 17.3, z / 240.0 - 23.1, c_seed ^ 0x902) * 85.0;
+                let valley_rift = fbm_simplex((x + vw_x) / 680.0, (z + vw_z) / 680.0, c_seed ^ 0x919, 3, 2.0, 0.5).abs();
+                let in_valley = 1.0 - smoothstep(0.08, 0.22, valley_rift);
+                let plateau_wall = sea + coastal_ramp + interior_plateau * (64.0 + ridges * (max_gain * 0.42)) + detail * 5.0;
+                let floor_h = sea + 7.5 + detail * 3.0;
+                let pv_h = lerp(plateau_wall, floor_h, in_valley * interior_plateau);
+                if interior_plateau > 0.30 && in_valley > 0.58 {
+                    in_pale_floor = true;
+                } else if interior_plateau > 0.30 && in_valley > 0.12 {
+                    in_deep_valley_wall = true;
+                }
+                blended_h += pv_h * eff_pale_val_w;
+                total_w += eff_pale_val_w;
+            }
+            // 1: Plains
+            if zone_weights[1] > 0.01 {
+                let plains_h = sea + coastal_ramp + interior_plateau * 9.0 + detail * 6.5;
+                blended_h += plains_h * zone_weights[1];
+                total_w += zone_weights[1];
+            }
+            // 2: Mountains
+            if zone_weights[2] > 0.01 {
+                let m_ridges = ridged_fbm(x / 320.0, z / 320.0, c_seed ^ 0x812, 5);
+                let mtn_h = sea + coastal_ramp + interior_plateau * (max_gain * 0.25) + m_ridges.powf(1.35) * (max_gain * 0.85) + detail * 7.0;
+                blended_h += mtn_h * zone_weights[2];
+                total_w += zone_weights[2];
+            }
+            // 3: Canyons
+            if zone_weights[3] > 0.01 {
+                let plateau_raw = (fbm_simplex(x / 460.0, z / 460.0, c_seed ^ 0x823, 3, 2.0, 0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
+                let steps = 5.0_f32;
+                let s_scaled = plateau_raw * steps;
+                let s_fl = s_scaled.floor();
+                let s_f = s_scaled - s_fl;
+                let terraced = (s_fl + s_f * s_f * (3.0 - 2.0 * s_f)) / steps;
+                let canyon_warp = simplex2(x / 300.0, z / 300.0, c_seed ^ 0x824) * 95.0;
+                let chasm_n = fbm_simplex((x + canyon_warp) / 420.0, (z - canyon_warp) / 420.0, c_seed ^ 0x825, 3, 2.0, 0.5).abs();
+                let chasm_cut = 1.0 - smoothstep(0.02, 0.16, chasm_n);
+                let mesa_h = sea + 36.0 + terraced * (max_gain * 0.42) + detail * 2.5;
+                let canyon_floor = sea + 4.0 + detail * 2.5;
+                let canyon_h = lerp(mesa_h, canyon_floor, chasm_cut * 0.92);
+                let final_canyon = lerp(sea + coastal_ramp, canyon_h, interior_plateau);
+                blended_h += final_canyon * zone_weights[3];
+                total_w += zone_weights[3];
+            }
+            // 4: Lençóis Maranhenses
+            if zone_weights[4] > 0.01 {
+                let ang = 0.56_f32;
+                let wx_d = x * ang.cos() - z * ang.sin();
+                let wz_d = x * ang.sin() + z * ang.cos();
+                let dune_warp = simplex2(wx_d / 160.0, wz_d / 160.0, c_seed ^ 0x831) * 1.45
+                    + simplex2(wx_d / 55.0, wz_d / 55.0, c_seed ^ 0x832) * 0.42;
+                let cross = simplex2(wx_d / 280.0 + 9.2, wz_d / 140.0 - 4.5, c_seed ^ 0x833) * 0.5 + 0.5;
+                let wave = ((wx_d / 26.0 + dune_warp).sin() * 0.5 + 0.5).powf(1.3);
+                let dune_raw = sea - 2.6 + wave * (14.5 + cross * 5.0);
+                let lencois_h = lerp(sea + coastal_ramp * 0.4, dune_raw, smoothstep(0.05, 0.35, best_land));
+                blended_h += lencois_h * zone_weights[4];
+                total_w += zone_weights[4];
+            }
+            // 5: Hills
+            if zone_weights[5] > 0.01 {
+                let hill_n = fbm_simplex(x / 240.0, z / 240.0, c_seed ^ 0x841, 4, 2.0, 0.48);
+                let hills_h = sea + coastal_ramp + interior_plateau * (22.0 + hill_n * 24.0) + detail * 6.0;
+                blended_h += hills_h * zone_weights[5];
+                total_w += zone_weights[5];
+            }
+            // 6: Volcanic (giant volcano cones with lava craters + large lava lakes)
+            if eff_volc_w > 0.01 {
+                let (mut volc_h, mut lava_y, in_crater, in_lake) = eval_volcanic_column(
+                    x,
+                    z,
+                    sea,
+                    max_gain,
+                    interior_plateau,
+                    coastal_ramp,
+                    c_seed,
+                    detail,
+                );
+                // When entire continent is Volcanic climate (auto), embed occasional deep Sulfur Valley basins
+                if c.climate == ContinentClimate::Volcanic && zone_weights[6] < 0.1 && !in_crater && !in_lake && interior_plateau > 0.4 {
+                    let sulf_rift = fbm_simplex(x / 720.0, z / 720.0, c_seed ^ 0x944, 3, 2.0, 0.5);
+                    if sulf_rift < -0.32 {
+                        let s_t = smoothstep(-0.32, -0.48, sulf_rift);
+                        volc_h = lerp(volc_h, sea + 8.5 + detail * 2.5, s_t);
+                        if s_t > 0.55 {
+                            in_sulfur_floor = true;
+                            lava_y = None;
+                        }
+                    }
+                }
+                volcanic_weight = eff_volc_w;
+                if eff_volc_w > 0.55 {
+                    volc_lava_y = lava_y;
+                }
+                blended_h += volc_h * eff_volc_w;
+                total_w += eff_volc_w;
+            }
+            // 7: Sulfur Basin (deep walled valley bottom)
+            if zone_weights[7] > 0.01 {
+                let floor_h = sea + 7.5 + detail * 3.0;
+                deep_sulfur_w = zone_weights[7];
+                blended_h += floor_h * zone_weights[7];
+                total_w += zone_weights[7];
+            }
+            // 8: Pale Garden (deep walled valley bottom)
+            if zone_weights[8] > 0.01 {
+                let floor_h = sea + 8.5 + detail * 3.5;
+                deep_pale_w = zone_weights[8];
+                blended_h += floor_h * zone_weights[8];
+                total_w += zone_weights[8];
+            }
+
+            height = if total_w > 0.0 { blended_h / total_w } else { auto_h };
+
+            // Sculpt tall surrounding valley walls + flat deep floors for painted Sulfur (7) & Pale Garden (8)
+            let zv = (deep_sulfur_w + deep_pale_w).clamp(0.0, 1.0);
+            if zv > 0.02 && on_land {
+                let wall_ring = smoothstep(0.02, 0.25, zv) * (1.0 - smoothstep(0.32, 0.64, zv));
+                let outer_cont_wall = if zv > 0.55 {
+                    smoothstep(0.14, 0.34, best_land) * (1.0 - smoothstep(0.38, 0.65, best_land)) * zv
+                } else {
+                    0.0
+                };
+                let wall_t = wall_ring.max(outer_cont_wall).clamp(0.0, 1.0);
+                let rim_target = (sea + 76.0 + max_gain * 0.34 + ridges * 26.0).min(c.max_elevation - 4.0);
+                if wall_t > 0.05 {
+                    height = lerp(height, height.max(rim_target), wall_t);
+                    if wall_t > 0.32 {
+                        in_deep_valley_wall = true;
+                    }
+                }
+                if zv > 0.62 && wall_t < 0.25 {
+                    if deep_sulfur_w >= deep_pale_w {
+                        in_sulfur_floor = true;
+                        height = sea + 7.5 + detail * 3.0;
+                    } else {
+                        in_pale_floor = true;
+                        height = sea + 8.5 + detail * 3.5;
+                    }
+                }
             }
 
             if height > c.max_elevation {
@@ -552,17 +730,53 @@ pub fn sample_macro_column(
             + detail * 14.0;
     }
 
-    // Carve rivers down toward sea level - 3 when on land (skip inside Lençóis dunes)
-    if on_land && zone_weights[4] < 0.35 && river_factor > 0.01 && height < sea + 65.0 {
-        let river_target = sea - 3.5;
-        let carve_blend = river_factor * (1.0 - ((height - sea) / 65.0).clamp(0.0, 1.0));
-        height = lerp(height, river_target, carve_blend * 0.88);
+    // Procedural deep rift valleys inside tall highlands (when not already inside a custom zone/volcano/lencois)
+    if on_land
+        && !in_sulfur_floor
+        && !in_pale_floor
+        && !in_deep_valley_wall
+        && volcanic_weight < 0.35
+        && zone_weights[3] < 0.35
+        && zone_weights[4] < 0.35
+        && volc_lava_y.is_none()
+        && interior_plateau_ctx > 0.45
+        && best_land_ctx > 0.35
+        && height > sea + 44.0
+    {
+        let r_warp = simplex2(x / 320.0, z / 320.0, c_seed ^ 0x918) * 110.0;
+        let rift = fbm_simplex((x + r_warp) / 1080.0, (z - r_warp) / 1080.0, c_seed ^ 0x919, 3, 2.0, 0.5).abs();
+        if rift < 0.082 {
+            let cut = 1.0 - smoothstep(0.025, 0.082, rift);
+            let floor_h = sea + 9.0 + detail * 2.8;
+            height = lerp(height, floor_h, cut);
+            if rift < 0.042 {
+                let valley_pick = simplex2(x / 1800.0, z / 1800.0, seed ^ 0x921);
+                if valley_pick > 0.25 {
+                    in_sulfur_floor = true;
+                } else {
+                    in_pale_floor = true;
+                }
+            } else {
+                in_deep_valley_wall = true;
+            }
+        }
     }
 
-    height = height.clamp((min_y + 4) as f32, (max_y - 4) as f32);
+    // Determine effective per-continent & per-biome river settings
+    let (rivers_enabled, r_density, r_width, r_depth, r_seed) = if let Some((c, _)) = best_continent {
+        (
+            c.rivers_enabled,
+            c.river_density.clamp(0.0, 2.0),
+            c.river_width.clamp(0.3, 3.0),
+            c.river_depth.clamp(2.0, 24.0),
+            seed ^ hash_str_u64(&c.id),
+        )
+    } else {
+        (true, 1.0, 1.0, 5.0, seed)
+    };
 
-    // Temperature: latitude gradient + large climate noise + altitude lapse rate
-    let lat_temp = (1.0 - (z.abs() / 25000.0).clamp(0.0, 1.0)) * 0.7 - 0.15;
+    // Approximate local climate before rivers (needed for desert vs tropical river behavior)
+    let lat_temp_pre = (1.0 - (z.abs() / 25000.0).clamp(0.0, 1.0)) * 0.7 - 0.15;
     let climate_temp = fbm_simplex(
         x / cfg.temperature_scale.max(300.0),
         z / cfg.temperature_scale.max(300.0),
@@ -571,11 +785,6 @@ pub fn sample_macro_column(
         2.0,
         0.5,
     ) * 0.85;
-    let alt_above_sea = (height - sea).max(0.0);
-    let lapse = (alt_above_sea / 180.0) * 0.75;
-    let mut temperature = (0.65 + lat_temp + climate_temp + cfg.temperature_bias - lapse).clamp(-0.6, 2.0);
-
-    // Moisture
     let raw_moist = fbm_simplex(
         x / cfg.moisture_scale.max(300.0),
         z / cfg.moisture_scale.max(300.0),
@@ -584,7 +793,95 @@ pub fn sample_macro_column(
         2.0,
         0.5,
     );
-    let mut moisture = (0.5 + raw_moist * 0.55 + cfg.moisture_bias).clamp(0.0, 1.0);
+    let pre_moist = (0.5 + raw_moist * 0.55 + cfg.moisture_bias).clamp(0.0, 1.0);
+    let pre_temp = (0.65 + lat_temp_pre + climate_temp + cfg.temperature_bias).clamp(-0.6, 2.0);
+
+    let is_volcanic_dom = volcanic_weight > 0.45
+        || best_continent.is_some_and(|(c, _)| c.climate == ContinentClimate::Volcanic && !has_custom_zones);
+    let is_canyon_dom = zone_weights[3] > 0.45
+        || best_continent.is_some_and(|(c, _)| c.climate == ContinentClimate::Badlands && !has_custom_zones);
+    let is_lencois_dom = zone_weights[4] >= 0.35;
+
+    let (biome_w_mult, max_carve_alt, depth_mult) = if is_lencois_dom {
+        (0.0_f32, 40.0_f32, 1.0_f32)
+    } else if is_volcanic_dom {
+        (1.85, 110.0, 1.1)
+    } else if is_canyon_dom {
+        (1.15, 110.0, 1.5)
+    } else if in_sulfur_floor || in_pale_floor {
+        (1.10, 45.0, 1.0)
+    } else if pre_moist > 0.72 && pre_temp > 0.6 {
+        (1.55, 58.0, 1.05)
+    } else if pre_temp > 0.95 && pre_moist < 0.32 {
+        (0.58, 45.0, 0.9)
+    } else {
+        (1.0, 68.0, 1.0)
+    };
+
+    let mut proc_river = 0.0_f32;
+    if on_land && rivers_enabled && r_density > 0.01 && biome_w_mult > 0.01 {
+        let scale1 = (1550.0 / (0.55 + r_density * 0.45)).max(520.0);
+        let rv1 = fbm_simplex(
+            (x + warp_x * 0.75) / scale1,
+            (z + warp_z * 0.75) / scale1,
+            r_seed ^ 0x404,
+            3,
+            2.0,
+            0.5,
+        )
+        .abs();
+        let half_band = 0.036 * r_width * biome_w_mult;
+        let f1 = (1.0 - (rv1 / half_band.max(0.008)).min(1.0)).powf(1.85);
+        proc_river = proc_river.max(f1);
+
+        if r_density > 0.65 {
+            let scale2 = scale1 * 0.62;
+            let rv2 = fbm_simplex(
+                (x - warp_z * 0.6) / scale2,
+                (z + warp_x * 0.6) / scale2,
+                r_seed ^ 0x409,
+                3,
+                2.0,
+                0.5,
+            )
+            .abs();
+            let f2 = (1.0 - (rv2 / (half_band * 0.72).max(0.006)).min(1.0)).powf(2.0);
+            proc_river = proc_river.max(f2 * 0.92);
+        }
+    }
+
+    let river_factor = proc_river.max(manual_river);
+    let mut is_lava_river = false;
+
+    if on_land && river_factor > 0.01 && height < sea + max_carve_alt && !in_deep_valley_wall {
+        if is_volcanic_dom {
+            // Wide rivers of molten magma carving across volcanic lowlands & volcano flanks
+            let target_bed = if height > sea + 22.0 {
+                (height - r_depth * depth_mult).max(sea + 1.5)
+            } else {
+                sea - 1.5
+            };
+            let carve_blend = river_factor * (1.0 - ((height - sea) / max_carve_alt).clamp(0.0, 0.65));
+            height = lerp(height, target_bed, carve_blend * 0.90);
+            if river_factor > 0.40 {
+                is_lava_river = true;
+                let lava_top = (height + 3.2).max(sea + 3.0);
+                volc_lava_y = Some(volc_lava_y.map_or(lava_top, |v| v.max(lava_top)));
+            }
+        } else if !is_lencois_dom || manual_river > 0.15 {
+            let river_target = sea - (r_depth * depth_mult).clamp(2.5, 18.0);
+            let carve_blend = river_factor * (1.0 - ((height - sea) / max_carve_alt).clamp(0.0, 1.0));
+            height = lerp(height, river_target, carve_blend * 0.90);
+        }
+    }
+
+    height = height.clamp((min_y + 4) as f32, (max_y - 4) as f32);
+
+    // Temperature: latitude gradient + large climate noise + altitude lapse rate
+    let alt_above_sea = (height - sea).max(0.0);
+    let lapse = (alt_above_sea / 180.0) * 0.75;
+    let mut temperature = (pre_temp - lapse).clamp(-0.6, 2.0);
+    let mut moisture = pre_moist;
 
     // Apply per-continent climate bias when Continental Rules are enabled
     if let Some((c, land_w)) = best_continent {
@@ -598,6 +895,8 @@ pub fn sample_macro_column(
                 ContinentClimate::Tropical => Some((1.25 - lapse * 0.5, 0.88)),
                 ContinentClimate::Badlands => Some((1.35 - lapse * 0.4, 0.22)),
                 ContinentClimate::CherryHighlands => Some((0.55 - lapse * 0.35, 0.66)),
+                ContinentClimate::Volcanic => Some((1.55 - lapse * 0.25, 0.18)),
+                ContinentClimate::PaleValleys => Some((0.46 - lapse * 0.4, 0.72)),
             };
             if let Some((ct, cm)) = target_clim {
                 temperature = lerp(temperature, ct + climate_temp * 0.22, c_blend).clamp(-0.6, 2.0);
@@ -606,15 +905,26 @@ pub fn sample_macro_column(
         }
     }
 
-    let is_river = on_land && zone_weights[4] < 0.35 && river_factor > 0.55 && height <= sea + 1.5;
+    let is_water_river =
+        on_land && !is_volcanic_dom && (!is_lencois_dom || manual_river > 0.25) && river_factor > 0.46 && height <= sea + 1.5;
+
     let (mut biome, mut material, mut vegetation) = classify_column(
         height,
         sea,
         temperature,
         moisture,
-        is_river,
+        is_water_river,
         detail,
     );
+
+    // Biome-specific riverbeds when water river is active
+    if is_water_river {
+        if temperature >= 0.05 && pre_moist > 0.72 {
+            material = MaterialId::Mud;
+        } else if is_canyon_dom {
+            material = MaterialId::RedSand;
+        }
+    }
 
     // Zone-specific surface classification when painted in Continent Studio
     if has_custom_zones {
@@ -626,10 +936,9 @@ pub fn sample_macro_column(
                 dom_id = zid;
             }
         }
-        if dom_w > 0.4 {
+        if dom_w > 0.4 && !is_water_river {
             match dom_id {
                 1 => {
-                    // Planícies
                     if height >= sea + 2.0 {
                         biome = if temperature < 0.1 { BiomeId::SnowyTaiga } else { BiomeId::Plains };
                         material = if temperature < 0.1 { MaterialId::SnowBlock } else { MaterialId::GrassBlock };
@@ -637,7 +946,6 @@ pub fn sample_macro_column(
                     }
                 }
                 2 => {
-                    // Montanhas
                     if height > sea + 85.0 {
                         biome = if temperature < 0.2 { BiomeId::FrozenPeaks } else { BiomeId::JaggedPeaks };
                         material = if temperature < 0.2 { MaterialId::SnowBlock } else { MaterialId::Stone };
@@ -645,7 +953,6 @@ pub fn sample_macro_column(
                     }
                 }
                 3 => {
-                    // Cânions / Mesas
                     if height >= sea + 1.5 {
                         biome = BiomeId::Badlands;
                         material = if height > sea + 36.0 { MaterialId::Terracotta } else { MaterialId::RedSand };
@@ -653,25 +960,15 @@ pub fn sample_macro_column(
                     }
                 }
                 4 => {
-                    // Lençóis Maranhenses: golden sand dunes + crystal freshwater lagoons
                     biome = if height < sea + 0.4 { BiomeId::Beach } else { BiomeId::Desert };
                     material = MaterialId::Sand;
                     vegetation = 0;
                 }
                 5 => {
-                    // Colinas / Floresta
                     if height >= sea + 2.0 {
                         biome = if detail > 0.2 { BiomeId::BirchForest } else { BiomeId::Forest };
                         material = MaterialId::GrassBlock;
                         vegetation = vegetation.max(150);
-                    }
-                }
-                6 => {
-                    // Vulcânico
-                    if height >= sea + 2.0 {
-                        biome = if height > sea + 55.0 { BiomeId::JaggedPeaks } else { BiomeId::StonyPeaks };
-                        material = if detail > 0.15 { MaterialId::Deepslate } else { MaterialId::Stone };
-                        vegetation = 0;
                     }
                 }
                 _ => {}
@@ -679,7 +976,61 @@ pub fn sample_macro_column(
         }
     }
 
-    let water_level = if height < sea { sea } else { min_y as f32 };
+    let mut water_level = if height < sea { sea } else { min_y as f32 };
+
+    // Apply Volcanic, Lava River/Lake, Sulfur Basin, and Pale Garden overrides cleanly
+    if is_lava_river || volc_lava_y.is_some_and(|ly| ly > height) {
+        biome = BiomeId::LavaRiver;
+        material = MaterialId::MagmaBlock;
+        vegetation = 0;
+        if let Some(ly) = volc_lava_y {
+            water_level = ly.min((max_y - 2) as f32);
+        }
+    } else if in_sulfur_floor {
+        biome = BiomeId::SulfurBasin;
+        vegetation = 0;
+        let s_patch = simplex2(x / 36.0, z / 36.0, c_seed ^ 0x951);
+        material = if s_patch > 0.22 {
+            MaterialId::SulfurCrust
+        } else if s_patch > -0.25 {
+            MaterialId::YellowTerracotta
+        } else {
+            MaterialId::Tuff
+        };
+        // Shallow thermal pools at very bottom depressions of sulfur valleys
+        if height < sea + 6.4 && !is_water_river {
+            water_level = sea + 6.4;
+            material = MaterialId::YellowTerracotta;
+        }
+    } else if in_pale_floor {
+        biome = BiomeId::PaleGarden;
+        vegetation = 205;
+        material = if detail > -0.28 {
+            MaterialId::PaleMossBlock
+        } else {
+            MaterialId::GrassBlock
+        };
+    } else if in_deep_valley_wall {
+        biome = BiomeId::StonyPeaks;
+        material = if detail > 0.0 {
+            MaterialId::Tuff
+        } else {
+            MaterialId::Deepslate
+        };
+        vegetation = 0;
+    } else if is_volcanic_dom && height >= sea + 0.5 {
+        biome = BiomeId::VolcanicPeaks;
+        vegetation = 0;
+        material = if detail > 0.35 {
+            MaterialId::Obsidian
+        } else if detail > -0.15 {
+            MaterialId::Basalt
+        } else {
+            MaterialId::Blackstone
+        };
+    }
+
+    let _ = max_gain_ctx;
 
     ColumnSample {
         height,

@@ -4,11 +4,11 @@ use crate::terrain::{
     TileData, WorldManager, apply_area_operation, encode_viewport_bin_gz, query_viewport_grid,
 };
 use crate::types::{
-    AreaOperationRequest, BlendMode, ContinentClimate, ContinentRule, ContinentalRulesConfig,
-    CreateWorldRequest, HeightClampMode, MaterialId, NoiseOpSpec, NoiseType, SelectionMaskSpec,
-    SelectionShape, UndergroundConfig, ViewportQuery, encode_b64,
+    AreaOperationRequest, BiomeId, BlendMode, ContinentClimate, ContinentRule,
+    ContinentalRulesConfig, CreateWorldRequest, HeightClampMode, MaterialId, NoiseOpSpec,
+    NoiseType, SelectionMaskSpec, SelectionShape, UndergroundConfig, ViewportQuery, encode_b64,
 };
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -161,9 +161,14 @@ fn test_custom_8_continents_and_binary_viewport() {
             } else {
                 ContinentClimate::Temperate
             },
+            rivers_enabled: true,
+            river_density: 1.0,
+            river_width: 1.0,
+            river_depth: 5.0,
             design_res: 0,
             mask_b64: None,
             zones_b64: None,
+            rivers_b64: None,
             decoded: None,
         });
     }
@@ -358,9 +363,14 @@ fn test_custom_drawn_continent_and_lencois_canyons_zones() {
         coastline_roughness: 0.1,
         max_elevation: 180.0,
         climate: ContinentClimate::Auto,
+        rivers_enabled: true,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
         design_res: res as u16,
         mask_b64: Some(encode_b64(&mask)),
         zones_b64: Some(encode_b64(&zones)),
+        rivers_b64: None,
         decoded: None,
     };
     rule.hydrate();
@@ -450,5 +460,294 @@ fn test_caves_and_ores_in_mca_export() {
     let mca = build_region_mca(&tile, cfg.min_y, cfg.max_y, cfg.seed, true, &ug).unwrap();
     assert!(mca.len() > 8192);
     assert_eq!(mca.len() % 4096, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn mca_contains_text(mca: &[u8], needle: &[u8]) -> bool {
+    for idx in 0..1024 {
+        let loc = u32::from_be_bytes(mca[idx * 4..idx * 4 + 4].try_into().unwrap());
+        let sector = (loc >> 8) as usize;
+        if sector < 2 {
+            continue;
+        }
+        let off = sector * 4096;
+        if off + 5 > mca.len() {
+            continue;
+        }
+        let len = u32::from_be_bytes(mca[off..off + 4].try_into().unwrap()) as usize;
+        if len <= 1 || off + 4 + len > mca.len() || mca[off + 4] != 2 {
+            continue;
+        }
+        let mut dec = ZlibDecoder::new(&mca[off + 5..off + 4 + len]);
+        let mut raw = Vec::new();
+        if dec.read_to_end(&mut raw).is_ok()
+            && raw.windows(needle.len()).any(|w| w == needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn test_per_continent_rivers_volcanic_lava_and_deep_valleys() {
+    let res = 96_usize;
+
+    // Helper to build a circular landmass mask
+    let make_circle_mask = || {
+        let mut m = vec![0_u8; res * res];
+        for z in 0..res {
+            for x in 0..res {
+                let nx = (x as f32 / (res - 1) as f32) * 2.0 - 1.0;
+                let nz = (z as f32 / (res - 1) as f32) * 2.0 - 1.0;
+                let d = (nx * nx + nz * nz).sqrt();
+                if d < 0.85 {
+                    let w = ((0.85 - d) / 0.25).clamp(0.0, 1.0);
+                    m[z * res + x] = (w * 255.0).round() as u8;
+                }
+            }
+        }
+        m
+    };
+
+    // Continent A: rivers disabled
+    let cont_a = ContinentRule {
+        id: "cont_no_rivers".to_string(),
+        name: "Sem Rios".to_string(),
+        center_x: -10_000.0,
+        center_z: 0.0,
+        size_blocks: 3500.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.1,
+        max_elevation: 160.0,
+        climate: ContinentClimate::Temperate,
+        rivers_enabled: false,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
+        design_res: 0,
+        mask_b64: None,
+        zones_b64: None,
+        rivers_b64: None,
+        decoded: None,
+    };
+
+    // Continent B: custom painted river channel across equator
+    let mask_b = make_circle_mask();
+    let zones_b = vec![1_u8; res * res]; // Plains
+    let mut rivers_b = vec![0_u8; res * res];
+    for z in 45..=50 {
+        for x in 18..(res - 18) {
+            if mask_b[z * res + x] > 10 {
+                rivers_b[z * res + x] = 255;
+            }
+        }
+    }
+    let mut cont_b = ContinentRule {
+        id: "cont_manual_river".to_string(),
+        name: "Com Rio Manual".to_string(),
+        center_x: 0.0,
+        center_z: 0.0,
+        size_blocks: 3200.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.05,
+        max_elevation: 160.0,
+        climate: ContinentClimate::Temperate,
+        rivers_enabled: true,
+        river_density: 1.0,
+        river_width: 1.2,
+        river_depth: 6.0,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask_b)),
+        zones_b64: Some(encode_b64(&zones_b)),
+        rivers_b64: Some(encode_b64(&rivers_b)),
+        decoded: None,
+    };
+    cont_b.hydrate();
+
+    // Continent C: Volcanic at tile (1, 0) center (x in [512..1023], z in [0..511])
+    let mask_c = make_circle_mask();
+    let zones_c = vec![6_u8; res * res];
+    let mut cont_c = ContinentRule {
+        id: "cont_volc".to_string(),
+        name: "Vulcânia".to_string(),
+        center_x: 768.0,
+        center_z: 256.0,
+        size_blocks: 2600.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.1,
+        max_elevation: 230.0,
+        climate: ContinentClimate::Volcanic,
+        rivers_enabled: true,
+        river_density: 1.4,
+        river_width: 1.4,
+        river_depth: 6.0,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask_c)),
+        zones_b64: Some(encode_b64(&zones_c)),
+        rivers_b64: None,
+        decoded: None,
+    };
+    cont_c.hydrate();
+
+    // Continent D: Deep valleys at tile (10, 0) center (x in [5120..5631], z in [0..511])
+    // West inside tile (nx ~ -0.3) = Sulfur Basin (7); East (nx ~ +0.3) = Pale Garden (8)
+    let mask_d = make_circle_mask();
+    let mut zones_d = vec![2_u8; res * res]; // Surrounding mountains
+    for z in 0..res {
+        for x in 0..res {
+            let nx = (x as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            let nz = (z as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            // Two distinct circular basins inside the continent
+            if ((nx + 0.34).powi(2) + nz.powi(2)).sqrt() < 0.28 {
+                zones_d[z * res + x] = 7; // Sulfur Basin
+            } else if ((nx - 0.34).powi(2) + nz.powi(2)).sqrt() < 0.28 {
+                zones_d[z * res + x] = 8; // Pale Garden
+            }
+        }
+    }
+    let mut cont_d = ContinentRule {
+        id: "cont_valleys".to_string(),
+        name: "Vales Profundos".to_string(),
+        center_x: 5376.0,
+        center_z: 256.0,
+        size_blocks: 1600.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.05,
+        max_elevation: 220.0,
+        climate: ContinentClimate::Auto,
+        rivers_enabled: false,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask_d)),
+        zones_b64: Some(encode_b64(&zones_d)),
+        rivers_b64: None,
+        decoded: None,
+    };
+    cont_d.hydrate();
+
+    let dir = temp_dir("rivers_volc_valleys");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "RiversVolcValleys".to_string(),
+            seed: Some(31415),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(320),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: Some(ContinentalRulesConfig {
+                enabled: true,
+                ocean_margin: 1800.0,
+                continents: vec![cont_a, cont_b, cont_c, cont_d],
+            }),
+        })
+        .unwrap();
+
+    // 1) Verify Continent A has zero rivers
+    for dz in (-800..=800).step_by(20) {
+        for dx in (-800..=800).step_by(40) {
+            let col = sample_macro_column(
+                -10_000 + dx,
+                dz,
+                cfg.seed,
+                cfg.sea_level,
+                cfg.min_y,
+                cfg.max_y,
+                &cfg.macro_climate,
+                &cfg.continental_rules,
+            );
+            assert_ne!(col.biome, BiomeId::River);
+            assert_ne!(col.biome, BiomeId::FrozenRiver);
+        }
+    }
+
+    // 2) Verify Continent B painted river carved a water river
+    let mut found_manual_river = false;
+    for dz in -180..=180 {
+        let col = sample_macro_column(
+            0,
+            dz,
+            cfg.seed,
+            cfg.sea_level,
+            cfg.min_y,
+            cfg.max_y,
+            &cfg.macro_climate,
+            &cfg.continental_rules,
+        );
+        if col.biome == BiomeId::River && col.water_level > col.height {
+            found_manual_river = true;
+            break;
+        }
+    }
+    assert!(found_manual_river, "Expected carved river in Continent B manual channel");
+
+    // 3) Verify Volcanic tile (1, 0): tall volcanic peaks + molten lava rivers/lakes in .mca
+    let tile_volc = TileData::generate_procedural(1, 0, &cfg);
+    let max_volc_h = tile_volc.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let has_lava_col = tile_volc
+        .biomes
+        .iter()
+        .zip(tile_volc.water_levels.iter().zip(tile_volc.heights.iter()))
+        .any(|(&b, (&w, &h))| b == BiomeId::LavaRiver as u16 && w > h);
+    let has_volc_peak = tile_volc.biomes.iter().any(|&b| b == BiomeId::VolcanicPeaks as u16);
+    assert!(max_volc_h > cfg.sea_level as f32 + 55.0, "Expected giant volcanic peak, got max {}", max_volc_h);
+    assert!(has_volc_peak, "Expected VolcanicPeaks biome columns");
+    assert!(has_lava_col, "Expected LavaRiver / lava lake / crater columns with lava > height");
+
+    let mut ug_no_caves = UndergroundConfig::default();
+    ug_no_caves.caves_enabled = false;
+    ug_no_caves.ores_enabled = false;
+    let mca_volc = build_region_mca(&tile_volc, cfg.min_y, cfg.max_y, cfg.seed, false, &ug_no_caves).unwrap();
+    assert!(mca_contains_text(&mca_volc, b"minecraft:lava"), "Volcanic .mca must contain minecraft:lava");
+    assert!(
+        mca_contains_text(&mca_volc, b"minecraft:basalt") || mca_contains_text(&mca_volc, b"minecraft:magma_block"),
+        "Volcanic .mca must contain basalt/magma blocks"
+    );
+
+    // 4) Verify Deep Valleys tile (10, 0): tall valley walls (> sea + 55) + SulfurBasin & PaleGarden at low floor (< sea + 20)
+    let tile_val = TileData::generate_procedural(10, 0, &cfg);
+    let max_wall_h = tile_val.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sulfur_heights = Vec::new();
+    let mut pale_heights = Vec::new();
+    for (i, &b) in tile_val.biomes.iter().enumerate() {
+        if b == BiomeId::SulfurBasin as u16 {
+            sulfur_heights.push(tile_val.heights[i]);
+        } else if b == BiomeId::PaleGarden as u16 {
+            pale_heights.push(tile_val.heights[i]);
+        }
+    }
+    assert!(!sulfur_heights.is_empty(), "Expected SulfurBasin columns at deep valley floor");
+    assert!(!pale_heights.is_empty(), "Expected PaleGarden columns at deep valley floor");
+    let avg_sulfur = sulfur_heights.iter().sum::<f32>() / sulfur_heights.len() as f32;
+    let avg_pale = pale_heights.iter().sum::<f32>() / pale_heights.len() as f32;
+    assert!(
+        max_wall_h - avg_sulfur >= 35.0,
+        "Expected Sulfur Basin inside deep valley (wall {} vs sulfur floor {})",
+        max_wall_h,
+        avg_sulfur
+    );
+    assert!(
+        max_wall_h - avg_pale >= 35.0,
+        "Expected Pale Garden inside deep valley (wall {} vs pale floor {})",
+        max_wall_h,
+        avg_pale
+    );
+
+    let mca_val = build_region_mca(&tile_val, cfg.min_y, cfg.max_y, cfg.seed, true, &ug_no_caves).unwrap();
+    assert!(mca_contains_text(&mca_val, b"minecraft:pale_garden"), "Valley .mca must contain minecraft:pale_garden biome");
+    assert!(mca_contains_text(&mca_val, b"minecraft:pale_moss_block"), "Valley .mca must contain minecraft:pale_moss_block");
+    assert!(
+        mca_contains_text(&mca_val, b"minecraft:yellow_concrete_powder") || mca_contains_text(&mca_val, b"minecraft:yellow_terracotta"),
+        "Valley .mca must contain sulfur blocks"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
