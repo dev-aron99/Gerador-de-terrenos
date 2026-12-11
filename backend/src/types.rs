@@ -860,3 +860,26 @@ pub struct ExportJobStatus {
     pub error: Option<String>,
     pub file_size_bytes: Option<u64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportRegionRequest {
+    pub tx: i32,
+    pub tz: i32,
+    pub include_vegetation: bool,
+    #[serde(default)]
+    pub underground: UndergroundConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportDatapackFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportManifestResponse {
+    pub world_folder: String,
+    pub regions: Vec<[i32; 2]>,
+    pub level_dat_b64: String,
+    pub datapack_files: Vec<ExportDatapackFile>,
+}

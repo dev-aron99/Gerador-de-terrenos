@@ -227,6 +227,25 @@ export interface ExportJobStatus {
   file_size_bytes?: number | null;
 }
 
+export interface StorageInfo {
+  exports_count: number;
+  exports_bytes: number;
+  worlds_bytes: number;
+  free_bytes: number | null;
+}
+
+export interface ExportDatapackFile {
+  path: string;
+  content: string;
+}
+
+export interface ExportManifestResponse {
+  world_folder: string;
+  regions: [number, number][];
+  level_dat_b64: string;
+  datapack_files: ExportDatapackFile[];
+}
+
 export type ViewLayer = 'biome' | 'elevation' | 'temperature' | 'moisture' | 'vegetation' | 'slope';
 export type EditorMode = 'navigate' | 'brush' | 'select_rect' | 'select_circle' | 'select_polygon';
 export type MainViewMode = 'local_3d' | 'world_3d' | 'world_2d';

@@ -1,12 +1,14 @@
-use crate::mca::build_region_mca;
+use crate::api::cleanup_exports_dir;
+use crate::mca::{build_export_manifest, build_region_mca, export_world_zip};
 use crate::noise::{sample_macro_column, sample_noise_spec};
 use crate::terrain::{
     TileData, WorldManager, apply_area_operation, encode_viewport_bin_gz, query_viewport_grid,
 };
 use crate::types::{
     AreaOperationRequest, BiomeId, BlendMode, ContinentClimate, ContinentRule,
-    ContinentalRulesConfig, CreateWorldRequest, HeightClampMode, MaterialId, NoiseOpSpec,
-    NoiseType, SelectionMaskSpec, SelectionShape, UndergroundConfig, ViewportQuery, encode_b64,
+    ContinentalRulesConfig, CreateWorldRequest, ExportWorldRequest, HeightClampMode, MaterialId,
+    NoiseOpSpec, NoiseType, SelectionMaskSpec, SelectionShape, UndergroundConfig, ViewportQuery,
+    decode_b64, encode_b64,
 };
 use flate2::read::{GzDecoder, ZlibDecoder};
 use std::io::Read;
@@ -748,6 +750,67 @@ fn test_per_continent_rivers_volcanic_lava_and_deep_valleys() {
         mca_contains_text(&mca_val, b"minecraft:yellow_concrete_powder") || mca_contains_text(&mca_val, b"minecraft:yellow_terracotta"),
         "Valley .mca must contain sulfur blocks"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_manifest_and_cleanup_helpers() {
+    let dir = temp_dir("manifest_cleanup");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "Manifest Test!".to_string(),
+            seed: Some(7070),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: None,
+        })
+        .unwrap();
+
+    let world_arc = mgr.get_world(&cfg.id).unwrap();
+    let req = ExportWorldRequest {
+        min_x: 0,
+        min_z: 0,
+        max_x: 511,
+        max_z: 511,
+        include_vegetation: false,
+        include_datapack: true,
+        underground: UndergroundConfig::default(),
+    };
+
+    {
+        let mut world = world_arc.lock().unwrap();
+        let manifest = build_export_manifest(&mut world, &req).unwrap();
+        assert_eq!(manifest.world_folder, "Manifest_Test_");
+        assert_eq!(manifest.regions, vec![[0, 0]]);
+        assert_eq!(manifest.datapack_files.len(), 2);
+        let decoded_level = decode_b64(&manifest.level_dat_b64).expect("valid base64 level.dat");
+        assert!(decoded_level.len() > 20);
+        // Gzip header magic bytes
+        assert_eq!(&decoded_level[0..2], &[0x1f, 0x8b]);
+
+        let zip_path = dir.join("test_export.zip");
+        export_world_zip(&mut world, &req, &zip_path, |_d, _t| {}).unwrap();
+        assert!(zip_path.exists());
+        assert!(std::fs::metadata(&zip_path).unwrap().len() > 8192);
+    }
+
+    // Verify cleanup_exports_dir keeps running job archives and removes stale archives
+    let exports_dir = dir.join("exports_tmp");
+    std::fs::create_dir_all(&exports_dir).unwrap();
+    std::fs::write(exports_dir.join("w_keep123.zip"), b"keep").unwrap();
+    std::fs::write(exports_dir.join("w_stale456.zip"), b"stale_bytes").unwrap();
+    let mut keep = std::collections::HashSet::new();
+    keep.insert("keep123".to_string());
+    let (removed, freed) = cleanup_exports_dir(&exports_dir, &keep);
+    assert_eq!(removed, 1);
+    assert_eq!(freed, 11);
+    assert!(exports_dir.join("w_keep123.zip").exists());
+    assert!(!exports_dir.join("w_stale456.zip").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

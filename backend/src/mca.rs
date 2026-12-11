@@ -1,8 +1,8 @@
 use crate::noise::{hash2d, noise3, splitmix64};
 use crate::terrain::{TileData, WorldInstance, block_to_tile_coord};
 use crate::types::{
-    BiomeId, CHUNK_SIZE, CHUNKS_PER_TILE, ExportWorldRequest, MaterialId, TILE_SIZE,
-    UndergroundConfig,
+    BiomeId, CHUNK_SIZE, CHUNKS_PER_TILE, ExportDatapackFile, ExportManifestResponse,
+    ExportWorldRequest, MaterialId, TILE_SIZE, UndergroundConfig, encode_b64,
 };
 use anyhow::Result;
 use flate2::Compression;
@@ -971,74 +971,30 @@ fn build_level_dat(
     Ok(gz.finish()?)
 }
 
-/// Export requested bounding box of regions to a Minecraft 1.21+ world `.zip`.
-pub fn export_world_zip<F>(
-    world: &mut WorldInstance,
-    req: &ExportWorldRequest,
-    out_zip_path: &Path,
-    mut on_progress: F,
-) -> Result<()>
-where
-    F: FnMut(usize, usize),
-{
-    let min_tx = req.min_x.div_euclid(TILE_SIZE as i32);
-    let max_tx = req.max_x.div_euclid(TILE_SIZE as i32);
-    let min_tz = req.min_z.div_euclid(TILE_SIZE as i32);
-    let max_tz = req.max_z.div_euclid(TILE_SIZE as i32);
-
-    let mut regions = Vec::new();
-    for tz in min_tz..=max_tz {
-        for tx in min_tx..=max_tx {
-            regions.push((tx, tz));
-        }
-    }
-
-    let total = regions.len();
-    on_progress(0, total);
-
-    let file = File::create(out_zip_path)?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    let cfg = world.config.clone();
-    let spawn_x = (req.min_x + req.max_x) / 2;
-    let spawn_z = (req.min_z + req.max_z) / 2;
-    let (stx, slx) = block_to_tile_coord(spawn_x);
-    let (stz, slz) = block_to_tile_coord(spawn_z);
-    let spawn_tile = world.get_or_load_tile(stx, stz)?;
-    let spawn_y = spawn_tile.heights[slz * TILE_SIZE + slx].ceil() as i32 + 2;
-
-    let world_folder = cfg
-        .name
+pub fn sanitize_world_folder(name: &str) -> String {
+    let cleaned: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect::<String>();
-    let prefix = if world_folder.is_empty() {
+        .collect();
+    if cleaned.is_empty() {
         "terraforge_world".to_string()
     } else {
-        world_folder
-    };
+        cleaned
+    }
+}
 
-    // Write level.dat
-    let level_dat = build_level_dat(&cfg.name, cfg.seed, spawn_x, spawn_y, spawn_z)?;
-    zip.start_file(format!("{}/level.dat", prefix), opts)?;
-    zip.write_all(&level_dat)?;
-
-    // Optional datapack for custom height limits (e.g. -64..384 or up to 1024)
-    if req.include_datapack {
-        let total_h = ((cfg.max_y - cfg.min_y + 15) / 16) * 16;
-        zip.start_file(format!("{}/datapacks/terraforge_world/pack.mcmeta", prefix), opts)?;
-        zip.write_all(
-            br#"{
+pub fn build_datapack_files(min_y: i32, max_y: i32) -> Vec<ExportDatapackFile> {
+    let total_h = ((max_y - min_y + 15) / 16) * 16;
+    let pack_mcmeta = r#"{
   "pack": {
     "pack_format": 48,
     "description": "TerraForge MC custom height & worldgen configuration (MC 1.21+)"
   }
-}"#,
-        )?;
+}"#
+    .to_string();
 
-        let dim_type = format!(
-            r##"{{
+    let dim_type = format!(
+        r##"{{
   "ultrawarm": false,
   "natural": true,
   "piglin_safe": false,
@@ -1061,35 +1017,136 @@ where
   }},
   "monster_spawn_block_light_limit": 0
 }}"##,
-            min_y = cfg.min_y,
-            total_h = total_h
-        );
-        zip.start_file(
-            format!(
-                "{}/datapacks/terraforge_world/data/minecraft/dimension_type/overworld.json",
-                prefix
-            ),
-            opts,
-        )?;
-        zip.write_all(dim_type.as_bytes())?;
-    }
+        min_y = min_y,
+        total_h = total_h
+    );
 
-    // Stream each Anvil region (.mca)
-    for (idx, &(tx, tz)) in regions.iter().enumerate() {
-        let tile = world.get_or_load_tile(tx, tz)?;
-        let mca_bytes = build_region_mca(
-            &tile,
-            cfg.min_y,
-            cfg.max_y,
-            cfg.seed,
-            req.include_vegetation,
-            &req.underground,
-        )?;
-        zip.start_file(format!("{}/region/r.{}.{}.mca", prefix, tx, tz), opts)?;
-        zip.write_all(&mca_bytes)?;
-        on_progress(idx + 1, total);
-    }
+    vec![
+        ExportDatapackFile {
+            path: "datapacks/terraforge_world/pack.mcmeta".to_string(),
+            content: pack_mcmeta,
+        },
+        ExportDatapackFile {
+            path: "datapacks/terraforge_world/data/minecraft/dimension_type/overworld.json"
+                .to_string(),
+            content: dim_type,
+        },
+    ]
+}
 
-    zip.finish()?;
-    Ok(())
+fn compute_export_regions(req: &ExportWorldRequest) -> Vec<[i32; 2]> {
+    let min_tx = req.min_x.div_euclid(TILE_SIZE as i32);
+    let max_tx = req.max_x.div_euclid(TILE_SIZE as i32);
+    let min_tz = req.min_z.div_euclid(TILE_SIZE as i32);
+    let max_tz = req.max_z.div_euclid(TILE_SIZE as i32);
+
+    let mut regions = Vec::new();
+    for tz in min_tz..=max_tz {
+        for tx in min_tx..=max_tx {
+            regions.push([tx, tz]);
+        }
+    }
+    regions
+}
+
+/// Build an in-memory export manifest (region list, level.dat, datapack files) with zero VPS disk writes.
+pub fn build_export_manifest(
+    world: &mut WorldInstance,
+    req: &ExportWorldRequest,
+) -> Result<ExportManifestResponse> {
+    let cfg = world.config.clone();
+    let regions = compute_export_regions(req);
+    let spawn_x = (req.min_x + req.max_x) / 2;
+    let spawn_z = (req.min_z + req.max_z) / 2;
+    let (stx, slx) = block_to_tile_coord(spawn_x);
+    let (stz, slz) = block_to_tile_coord(spawn_z);
+    let spawn_tile = world.get_or_load_tile(stx, stz)?;
+    let spawn_y = spawn_tile.heights[slz * TILE_SIZE + slx].ceil() as i32 + 2;
+
+    let world_folder = sanitize_world_folder(&cfg.name);
+    let level_dat = build_level_dat(&cfg.name, cfg.seed, spawn_x, spawn_y, spawn_z)?;
+    let datapack_files = if req.include_datapack {
+        build_datapack_files(cfg.min_y, cfg.max_y)
+    } else {
+        Vec::new()
+    };
+
+    Ok(ExportManifestResponse {
+        world_folder,
+        regions,
+        level_dat_b64: encode_b64(&level_dat),
+        datapack_files,
+    })
+}
+
+/// Export requested bounding box of regions to a Minecraft 1.21+ world `.zip`.
+pub fn export_world_zip<F>(
+    world: &mut WorldInstance,
+    req: &ExportWorldRequest,
+    out_zip_path: &Path,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    let res = (|| -> Result<()> {
+        let regions = compute_export_regions(req);
+        let total = regions.len();
+        on_progress(0, total);
+
+        let file = File::create(out_zip_path)?;
+        let mut zip = ZipWriter::new(file);
+        let deflated_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        // Anvil .mca chunks are already zlib-compressed; Stored avoids wasted CPU & temp overhead
+        let stored_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+        let cfg = world.config.clone();
+        let spawn_x = (req.min_x + req.max_x) / 2;
+        let spawn_z = (req.min_z + req.max_z) / 2;
+        let (stx, slx) = block_to_tile_coord(spawn_x);
+        let (stz, slz) = block_to_tile_coord(spawn_z);
+        let spawn_tile = world.get_or_load_tile(stx, stz)?;
+        let spawn_y = spawn_tile.heights[slz * TILE_SIZE + slx].ceil() as i32 + 2;
+
+        let prefix = sanitize_world_folder(&cfg.name);
+
+        // Write level.dat
+        let level_dat = build_level_dat(&cfg.name, cfg.seed, spawn_x, spawn_y, spawn_z)?;
+        zip.start_file(format!("{}/level.dat", prefix), deflated_opts)?;
+        zip.write_all(&level_dat)?;
+
+        // Optional datapack for custom height limits (e.g. -64..384 or up to 1024)
+        if req.include_datapack {
+            for dp in build_datapack_files(cfg.min_y, cfg.max_y) {
+                zip.start_file(format!("{}/{}", prefix, dp.path), deflated_opts)?;
+                zip.write_all(dp.content.as_bytes())?;
+            }
+        }
+
+        // Stream each Anvil region (.mca)
+        for (idx, &[tx, tz]) in regions.iter().enumerate() {
+            let tile = world.get_or_load_tile(tx, tz)?;
+            let mca_bytes = build_region_mca(
+                &tile,
+                cfg.min_y,
+                cfg.max_y,
+                cfg.seed,
+                req.include_vegetation,
+                &req.underground,
+            )?;
+            zip.start_file(format!("{}/region/r.{}.{}.mca", prefix, tx, tz), stored_opts)?;
+            zip.write_all(&mca_bytes)?;
+            on_progress(idx + 1, total);
+        }
+
+        zip.finish()?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(out_zip_path);
+    }
+    res
 }

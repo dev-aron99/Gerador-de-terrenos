@@ -3,7 +3,9 @@ import type {
   BrushStrokeRequest,
   ContinentalRulesConfig,
   ExportJobStatus,
+  ExportManifestResponse,
   OverviewResponse,
+  StorageInfo,
   UndergroundConfig,
   ViewportGridResponse,
   WorldConfig,
@@ -234,5 +236,60 @@ export const api = {
       };
     }
     return status;
+  },
+
+  async getStorage(): Promise<StorageInfo> {
+    return jsonFetch(apiUrl('/storage'));
+  },
+
+  async clearExports(): Promise<{ removed_count: number; freed_bytes: number }> {
+    return jsonFetch(apiUrl('/exports'), { method: 'DELETE' });
+  },
+
+  async getExportManifest(
+    worldId: string,
+    req: {
+      min_x: number;
+      min_z: number;
+      max_x: number;
+      max_z: number;
+      include_vegetation: boolean;
+      include_datapack: boolean;
+      underground?: UndergroundConfig;
+    }
+  ): Promise<ExportManifestResponse> {
+    return jsonFetch(apiUrl(`/worlds/${worldId}/export/manifest`), {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
+  async fetchExportRegion(
+    worldId: string,
+    req: {
+      tx: number;
+      tz: number;
+      include_vegetation: boolean;
+      underground?: UndergroundConfig;
+    },
+    signal?: AbortSignal
+  ): Promise<ArrayBuffer> {
+    const res = await fetch(apiUrl(`/worlds/${worldId}/export/region`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.arrayBuffer();
   },
 };
