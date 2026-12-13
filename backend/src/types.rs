@@ -458,6 +458,62 @@ pub struct ContinentDesignBuffers {
     pub mask: Vec<u8>,
     pub zones: Vec<u8>,
     pub rivers: Vec<u8>,
+    pub valley_ext_dist: Vec<f32>,
+    pub valley_int_dist: Vec<f32>,
+    pub has_painted_valley: bool,
+}
+
+fn compute_chamfer_distance(res: usize, seed_zero: impl Fn(usize) -> bool) -> Vec<f32> {
+    let n = res * res;
+    let max_d = 16.0_f32;
+    let mut dist = vec![max_d; n];
+    for (i, d) in dist.iter_mut().enumerate() {
+        if seed_zero(i) {
+            *d = 0.0;
+        }
+    }
+    let diag = std::f32::consts::SQRT_2;
+    // Forward pass (top-left -> bottom-right)
+    for z in 0..res {
+        for x in 0..res {
+            let i = z * res + x;
+            let mut d = dist[i];
+            if x > 0 {
+                d = d.min(dist[i - 1] + 1.0);
+            }
+            if z > 0 {
+                d = d.min(dist[i - res] + 1.0);
+                if x > 0 {
+                    d = d.min(dist[i - res - 1] + diag);
+                }
+                if x + 1 < res {
+                    d = d.min(dist[i - res + 1] + diag);
+                }
+            }
+            dist[i] = d.min(max_d);
+        }
+    }
+    // Backward pass (bottom-right -> top-left)
+    for z in (0..res).rev() {
+        for x in (0..res).rev() {
+            let i = z * res + x;
+            let mut d = dist[i];
+            if x + 1 < res {
+                d = d.min(dist[i + 1] + 1.0);
+            }
+            if z + 1 < res {
+                d = d.min(dist[i + res] + 1.0);
+                if x + 1 < res {
+                    d = d.min(dist[i + res + 1] + diag);
+                }
+                if x > 0 {
+                    d = d.min(dist[i + res - 1] + diag);
+                }
+            }
+            dist[i] = d.min(max_d);
+        }
+    }
+    dist
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,11 +569,27 @@ impl ContinentRule {
                             .and_then(decode_b64)
                             .filter(|r| r.len() == expected)
                             .unwrap_or_else(|| vec![0_u8; expected]);
+                        let has_painted_valley = (0..expected)
+                            .any(|i| mask[i] > 10 && (zones[i] == 7 || zones[i] == 8));
+                        let (valley_ext_dist, valley_int_dist) = if has_painted_valley {
+                            let ext = compute_chamfer_distance(res, |i| {
+                                mask[i] > 10 && (zones[i] == 7 || zones[i] == 8)
+                            });
+                            let int = compute_chamfer_distance(res, |i| {
+                                !(mask[i] > 10 && (zones[i] == 7 || zones[i] == 8))
+                            });
+                            (ext, int)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
                         self.decoded = Some(Arc::new(ContinentDesignBuffers {
                             res,
                             mask,
                             zones,
                             rivers,
+                            valley_ext_dist,
+                            valley_int_dist,
+                            has_painted_valley,
                         }));
                         return;
                     }

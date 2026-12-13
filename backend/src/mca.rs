@@ -1,4 +1,4 @@
-use crate::noise::{hash2d, noise3, splitmix64};
+use crate::noise::{hash2d, noise3, simplex2, splitmix64};
 use crate::terrain::{TileData, WorldInstance, block_to_tile_coord};
 use crate::types::{
     BiomeId, CHUNK_SIZE, CHUNKS_PER_TILE, ExportDatapackFile, ExportManifestResponse,
@@ -201,6 +201,13 @@ enum BlockKind {
     PaleOakLog,
     PaleOakLeaves,
     ClosedEyeblossom,
+    OrangeTerracotta,
+    RedTerracotta,
+    BrownTerracotta,
+    WhiteTerracotta,
+    LightGrayTerracotta,
+    Sandstone,
+    RedSandstone,
 }
 
 impl BlockKind {
@@ -275,7 +282,42 @@ impl BlockKind {
             Self::PaleOakLog => "minecraft:pale_oak_log",
             Self::PaleOakLeaves => "minecraft:pale_oak_leaves",
             Self::ClosedEyeblossom => "minecraft:closed_eyeblossom",
+            Self::OrangeTerracotta => "minecraft:orange_terracotta",
+            Self::RedTerracotta => "minecraft:red_terracotta",
+            Self::BrownTerracotta => "minecraft:brown_terracotta",
+            Self::WhiteTerracotta => "minecraft:white_terracotta",
+            Self::LightGrayTerracotta => "minecraft:light_gray_terracotta",
+            Self::Sandstone => "minecraft:sandstone",
+            Self::RedSandstone => "minecraft:red_sandstone",
         }
+    }
+}
+
+#[inline]
+fn tile_height_at(tile: &TileData, x: i32, z: i32, world_min_y: i32, world_max_y: i32) -> i32 {
+    let cx = x.clamp(0, TILE_SIZE as i32 - 1) as usize;
+    let cz = z.clamp(0, TILE_SIZE as i32 - 1) as usize;
+    tile.heights[cz * TILE_SIZE + cx]
+        .round()
+        .clamp((world_min_y + 1) as f32, (world_max_y - 10) as f32) as i32
+}
+
+/// Horizontal sedimentary strata bands for Badlands / Canyons walls (with gentle geological undulation).
+fn badlands_strata_block(wx: i32, y: i32, wz: i32, seed: u64) -> BlockKind {
+    let wave = (simplex2(wx as f32 / 140.0, wz as f32 / 140.0, seed ^ 0xBADA) * 3.0).round() as i32;
+    let band = (y + wave).rem_euclid(18);
+    match band {
+        0 | 1 | 2 => BlockKind::Terracotta,
+        3 | 4 => BlockKind::OrangeTerracotta,
+        5 => BlockKind::RedTerracotta,
+        6 | 7 => BlockKind::Terracotta,
+        8 | 9 => BlockKind::BrownTerracotta,
+        10 => BlockKind::YellowTerracotta,
+        11 | 12 => BlockKind::Terracotta,
+        13 => BlockKind::WhiteTerracotta,
+        14 => BlockKind::LightGrayTerracotta,
+        15 | 16 => BlockKind::OrangeTerracotta,
+        _ => BlockKind::BrownTerracotta,
     }
 }
 
@@ -392,11 +434,31 @@ fn build_chunk_nbt(
     let mut col_solid_y = vec![world_min_y; 256];
     let mut col_water_y = vec![world_min_y; 256];
     let mut col_biome = vec![BiomeId::Plains; 256];
+    let mut col_drop = [0_i32; 256];
+    let mut col_min_rad4_y = vec![world_min_y; 256];
+
+    const RAD4_OFFSETS: [(i32, i32); 12] = [
+        (2, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+        (4, 0),
+        (-4, 0),
+        (0, 4),
+        (0, -4),
+        (3, 3),
+        (3, -3),
+        (-3, 3),
+        (-3, -3),
+    ];
 
     for lz in 0..CHUNK_SIZE {
         for lx in 0..CHUNK_SIZE {
+            let col_idx = lz * 16 + lx;
             let tx_x = base_bx + lx;
             let tz_z = base_bz + lz;
+            let tx_i = tx_x as i32;
+            let tz_i = tz_z as i32;
             let tidx = tz_z * TILE_SIZE + tx_x;
             let surf_y = tile.heights[tidx]
                 .round()
@@ -406,14 +468,31 @@ fn build_chunk_nbt(
             let biome = BiomeId::from_u16(tile.biomes[tidx]);
             let top_block = material_to_block(mat);
 
-            col_surface_y[lz * 16 + lx] = surf_y.max(water_y);
-            col_solid_y[lz * 16 + lx] = surf_y;
-            col_water_y[lz * 16 + lx] = water_y;
-            col_biome[lz * 16 + lx] = biome;
+            let h_xm = tile_height_at(tile, tx_i - 1, tz_i, world_min_y, world_max_y);
+            let h_xp = tile_height_at(tile, tx_i + 1, tz_i, world_min_y, world_max_y);
+            let h_zm = tile_height_at(tile, tx_i, tz_i - 1, world_min_y, world_max_y);
+            let h_zp = tile_height_at(tile, tx_i, tz_i + 1, world_min_y, world_max_y);
+            let min_nbr1_y = h_xm.min(h_xp).min(h_zm).min(h_zp);
+            let drop = (surf_y - min_nbr1_y).max(0);
+
+            let mut min_rad4_y = min_nbr1_y;
+            for &(ox, oz) in &RAD4_OFFSETS {
+                min_rad4_y = min_rad4_y.min(tile_height_at(tile, tx_i + ox, tz_i + oz, world_min_y, world_max_y));
+            }
+
+            col_surface_y[col_idx] = surf_y.max(water_y);
+            col_solid_y[col_idx] = surf_y;
+            col_water_y[col_idx] = water_y;
+            col_biome[col_idx] = biome;
+            col_drop[col_idx] = drop;
+            col_min_rad4_y[col_idx] = min_rad4_y;
+
+            let wx = tile.tx * TILE_SIZE as i32 + tx_i;
+            let wz = tile.tz * TILE_SIZE as i32 + tz_i;
 
             let sub_block = match mat {
-                MaterialId::Sand => BlockKind::Sand,
-                MaterialId::RedSand => BlockKind::RedSand,
+                MaterialId::Sand => BlockKind::Sandstone,
+                MaterialId::RedSand => BlockKind::RedSandstone,
                 MaterialId::Terracotta => BlockKind::Terracotta,
                 MaterialId::SulfurCrust | MaterialId::YellowTerracotta => BlockKind::YellowTerracotta,
                 MaterialId::Tuff => BlockKind::Tuff,
@@ -428,18 +507,67 @@ fn build_chunk_nbt(
                 _ => BlockKind::Dirt,
             };
 
+            let cliff_rock = match biome {
+                BiomeId::VolcanicPeaks | BiomeId::LavaRiver => BlockKind::Basalt,
+                BiomeId::SulfurBasin | BiomeId::PaleGarden => BlockKind::Tuff,
+                _ => BlockKind::Stone,
+            };
+
+            let top_consolidated = if drop >= 2 {
+                match top_block {
+                    BlockKind::Sand => BlockKind::Sandstone,
+                    BlockKind::RedSand => BlockKind::RedSandstone,
+                    BlockKind::YellowConcretePowder => BlockKind::YellowTerracotta,
+                    other => other,
+                }
+            } else {
+                top_block
+            };
+
+            let exposed_floor_y = (min_nbr1_y - 2).max(world_min_y + 1);
+
             for y in world_min_y..=surf_y {
-                let b = if y == world_min_y {
+                let mut b = if y == world_min_y {
                     BlockKind::Bedrock
                 } else if y < 0 {
                     BlockKind::Deepslate
+                } else if biome == BiomeId::Badlands && y >= exposed_floor_y {
+                    if mat == MaterialId::RedSand && drop <= 1 {
+                        if y == surf_y {
+                            BlockKind::RedSand
+                        } else if y >= surf_y - 3 {
+                            BlockKind::RedSandstone
+                        } else {
+                            badlands_strata_block(wx, y, wz, seed)
+                        }
+                    } else {
+                        badlands_strata_block(wx, y, wz, seed)
+                    }
                 } else if y < surf_y - 3 {
                     BlockKind::Stone
                 } else if y < surf_y {
                     sub_block
                 } else {
-                    top_block
+                    top_consolidated
                 };
+
+                // Replace soft topsoil / loose blocks on exposed steep cliff faces with solid bedrock cliff stone
+                if biome != BiomeId::Badlands && drop >= 3 && y >= exposed_floor_y {
+                    if matches!(
+                        b,
+                        BlockKind::GrassBlock
+                            | BlockKind::Dirt
+                            | BlockKind::CoarseDirt
+                            | BlockKind::Podzol
+                            | BlockKind::Sand
+                            | BlockKind::RedSand
+                            | BlockKind::PaleMossBlock
+                            | BlockKind::YellowConcretePowder
+                    ) {
+                        b = cliff_rock;
+                    }
+                }
+
                 let y_off = (y - world_min_y) as usize;
                 blocks[(y_off * 16 + lz) * 16 + lx] = b;
             }
@@ -458,10 +586,8 @@ fn build_chunk_nbt(
                     };
                     blocks[(y_off * 16 + lz) * 16 + lx] = b;
                 }
-            } else if include_vegetation {
+            } else if include_vegetation && drop < 2 {
                 let veg = tile.vegetation[tidx];
-                let wx = tile.tx * TILE_SIZE as i32 + tx_x as i32;
-                let wz = tile.tz * TILE_SIZE as i32 + tz_z as i32;
                 let h = hash2d(wx as i64, wz as i64, seed ^ 0xBEEF);
 
                 if biome == BiomeId::Desert && veg > 4 && (h % 290 == 0) && surf_y + 3 < world_max_y {
@@ -505,7 +631,7 @@ fn build_chunk_nbt(
                 let tidx = tz_z * TILE_SIZE + tx_x;
                 let surf_y = tile.heights[tidx].round() as i32;
                 let water_y = tile.water_levels[tidx].round() as i32;
-                if water_y > surf_y || surf_y + 12 >= world_max_y {
+                if water_y > surf_y || surf_y + 12 >= world_max_y || col_drop[lz * 16 + lx] >= 2 {
                     continue;
                 }
                 let mat = MaterialId::from_u8(tile.materials[tidx]);
@@ -619,12 +745,16 @@ fn build_chunk_nbt(
                 let col_idx = lz * 16 + lx;
                 let surf_y = col_solid_y[col_idx];
                 let water_y = col_water_y[col_idx];
+                let min_rad4_y = col_min_rad4_y[col_idx];
+                let local_relief = (surf_y - min_rad4_y).max(0);
 
-                // Protect ocean/lake beds and optional surface seal
+                // Protect ocean/lake beds, exposed cliffs/canyon walls, and optional surface seal
                 let max_carve_y = if water_y > surf_y {
-                    surf_y - 5
+                    surf_y - 6
+                } else if local_relief >= 5 {
+                    min_rad4_y - 5
                 } else if underground.surface_openings {
-                    surf_y - 1
+                    surf_y - 2
                 } else {
                     surf_y - 9
                 };
@@ -665,6 +795,31 @@ fn build_chunk_nbt(
                             BlockKind::Lava
                         } else {
                             BlockKind::Air
+                        };
+                    }
+                }
+            }
+        }
+
+        // Prevent loose gravity blocks from hovering directly over carved cave openings
+        for lz in 0..CHUNK_SIZE {
+            for lx in 0..CHUNK_SIZE {
+                let col_idx = lz * 16 + lx;
+                let surf_y = col_solid_y[col_idx];
+                if surf_y <= world_min_y + 2 {
+                    continue;
+                }
+                for y in (world_min_y + 2)..=surf_y {
+                    let y_off = (y - world_min_y) as usize;
+                    let b_idx = (y_off * 16 + lz) * 16 + lx;
+                    let below_idx = ((y_off - 1) * 16 + lz) * 16 + lx;
+                    if matches!(blocks[below_idx], BlockKind::Air | BlockKind::Lava | BlockKind::Water) {
+                        blocks[b_idx] = match blocks[b_idx] {
+                            BlockKind::Sand => BlockKind::Sandstone,
+                            BlockKind::RedSand => BlockKind::RedSandstone,
+                            BlockKind::Gravel => BlockKind::Stone,
+                            BlockKind::YellowConcretePowder => BlockKind::YellowTerracotta,
+                            other => other,
                         };
                     }
                 }

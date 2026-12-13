@@ -92,6 +92,24 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[inline]
+fn bilerp_buf_u8(buf: &[u8], res: usize, x0: usize, z0: usize, tx: f32, tz: f32) -> f32 {
+    let a = buf[z0 * res + x0] as f32 / 255.0;
+    let b = buf[z0 * res + x0 + 1] as f32 / 255.0;
+    let c = buf[(z0 + 1) * res + x0] as f32 / 255.0;
+    let d = buf[(z0 + 1) * res + x0 + 1] as f32 / 255.0;
+    lerp(lerp(a, b, tx), lerp(c, d, tx), tz)
+}
+
+#[inline]
+fn bilerp_buf_f32(buf: &[f32], res: usize, x0: usize, z0: usize, tx: f32, tz: f32) -> f32 {
+    let a = buf[z0 * res + x0];
+    let b = buf[z0 * res + x0 + 1];
+    let c = buf[(z0 + 1) * res + x0];
+    let d = buf[(z0 + 1) * res + x0 + 1];
+    lerp(lerp(a, b, tx), lerp(c, d, tx), tz)
+}
+
+#[inline]
 fn grad2(hash: u64, dx: f32, dz: f32) -> f32 {
     match hash & 7 {
         0 => dx + dz,
@@ -440,6 +458,7 @@ pub fn sample_macro_column(
     let mut max_gain_ctx = cfg.base_amplitude.max(40.0);
     let mut interior_plateau_ctx = 1.0_f32;
     let mut best_land_ctx = 1.0_f32;
+    let mut valley_dist_pair: Option<(f32, f32)> = None;
 
     if continental_rules.enabled && !continental_rules.continents.is_empty() {
         let mut best_land = 0.0_f32;
@@ -543,11 +562,12 @@ pub fn sample_macro_column(
                     let clamped_id = if zid < 9 { zid } else { 0 };
                     zone_weights[clamped_id] += w;
                 }
-                let r00 = design.rivers[z0 * r + x0] as f32 / 255.0;
-                let r10 = design.rivers[z0 * r + x0 + 1] as f32 / 255.0;
-                let r01 = design.rivers[(z0 + 1) * r + x0] as f32 / 255.0;
-                let r11 = design.rivers[(z0 + 1) * r + x0 + 1] as f32 / 255.0;
-                manual_river = lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), tz);
+                manual_river = bilerp_buf_u8(&design.rivers, r, x0, z0, tx, tz);
+                if design.has_painted_valley {
+                    let v_ext = bilerp_buf_f32(&design.valley_ext_dist, r, x0, z0, tx, tz);
+                    let v_int = bilerp_buf_f32(&design.valley_int_dist, r, x0, z0, tx, tz);
+                    valley_dist_pair = Some((v_ext, v_int));
+                }
                 has_custom_zones = zone_weights[1..].iter().any(|&w| w > 0.01);
             } else {
                 zone_weights[0] = 1.0;
@@ -578,13 +598,13 @@ pub fn sample_macro_column(
                 let vw_x = simplex2(x / 240.0, z / 240.0, c_seed ^ 0x901) * 85.0;
                 let vw_z = simplex2(x / 240.0 + 17.3, z / 240.0 - 23.1, c_seed ^ 0x902) * 85.0;
                 let valley_rift = fbm_simplex((x + vw_x) / 680.0, (z + vw_z) / 680.0, c_seed ^ 0x919, 3, 2.0, 0.5).abs();
-                let in_valley = 1.0 - smoothstep(0.08, 0.22, valley_rift);
+                let in_valley = 1.0 - smoothstep(0.06, 0.28, valley_rift);
                 let plateau_wall = sea + coastal_ramp + interior_plateau * (64.0 + ridges * (max_gain * 0.42)) + detail * 5.0;
                 let floor_h = sea + 7.5 + detail * 3.0;
                 let pv_h = lerp(plateau_wall, floor_h, in_valley * interior_plateau);
                 if interior_plateau > 0.30 && in_valley > 0.58 {
                     in_pale_floor = true;
-                } else if interior_plateau > 0.30 && in_valley > 0.12 {
+                } else if interior_plateau > 0.30 && in_valley > 0.14 {
                     in_deep_valley_wall = true;
                 }
                 blended_h += pv_h * eff_pale_val_w;
@@ -603,17 +623,17 @@ pub fn sample_macro_column(
                 blended_h += mtn_h * zone_weights[2];
                 total_w += zone_weights[2];
             }
-            // 3: Canyons
+            // 3: Canyons (stepped mesas + wide sloped meandering chasms)
             if zone_weights[3] > 0.01 {
                 let plateau_raw = (fbm_simplex(x / 460.0, z / 460.0, c_seed ^ 0x823, 3, 2.0, 0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let steps = 5.0_f32;
+                let steps = 4.0_f32;
                 let s_scaled = plateau_raw * steps;
                 let s_fl = s_scaled.floor();
                 let s_f = s_scaled - s_fl;
                 let terraced = (s_fl + s_f * s_f * (3.0 - 2.0 * s_f)) / steps;
                 let canyon_warp = simplex2(x / 300.0, z / 300.0, c_seed ^ 0x824) * 95.0;
                 let chasm_n = fbm_simplex((x + canyon_warp) / 420.0, (z - canyon_warp) / 420.0, c_seed ^ 0x825, 3, 2.0, 0.5).abs();
-                let chasm_cut = 1.0 - smoothstep(0.02, 0.16, chasm_n);
+                let chasm_cut = 1.0 - smoothstep(0.03, 0.24, chasm_n);
                 let mesa_h = sea + 36.0 + terraced * (max_gain * 0.42) + detail * 2.5;
                 let canyon_floor = sea + 4.0 + detail * 2.5;
                 let canyon_h = lerp(mesa_h, canyon_floor, chasm_cut * 0.92);
@@ -690,30 +710,44 @@ pub fn sample_macro_column(
 
             height = if total_w > 0.0 { blended_h / total_w } else { auto_h };
 
-            // Sculpt tall surrounding valley walls + flat deep floors for painted Sulfur (7) & Pale Garden (8)
-            let zv = (deep_sulfur_w + deep_pale_w).clamp(0.0, 1.0);
-            if zv > 0.02 && on_land {
-                let wall_ring = smoothstep(0.02, 0.25, zv) * (1.0 - smoothstep(0.32, 0.64, zv));
-                let outer_cont_wall = if zv > 0.55 {
-                    smoothstep(0.14, 0.34, best_land) * (1.0 - smoothstep(0.38, 0.65, best_land)) * zv
-                } else {
-                    0.0
-                };
-                let wall_t = wall_ring.max(outer_cont_wall).clamp(0.0, 1.0);
-                let rim_target = (sea + 76.0 + max_gain * 0.34 + ridges * 26.0).min(c.max_elevation - 4.0);
-                if wall_t > 0.05 {
-                    height = lerp(height, height.max(rim_target), wall_t);
-                    if wall_t > 0.32 {
-                        in_deep_valley_wall = true;
+            // Sculpt wide natural mountain belt + smooth inner valley slopes for painted Sulfur (7) & Pale Garden (8)
+            if let Some((v_ext, v_int)) = valley_dist_pair {
+                if on_land {
+                    let mountain_h = (sea + 64.0 + max_gain * 0.36 + ridges * 30.0 + detail * 6.0)
+                        .min(c.max_elevation - 6.0);
+                    let outer_rise = smoothstep(8.5, 1.2, v_ext) * interior_plateau;
+                    if v_int <= 0.05 && outer_rise > 0.01 {
+                        height = lerp(height, height.max(mountain_h), outer_rise);
                     }
-                }
-                if zv > 0.62 && wall_t < 0.25 {
-                    if deep_sulfur_w >= deep_pale_w {
-                        in_sulfur_floor = true;
-                        height = sea + 7.5 + detail * 3.0;
-                    } else {
-                        in_pale_floor = true;
-                        height = sea + 8.5 + detail * 3.5;
+                    if v_int > 0.0 {
+                        let slope_t = smoothstep(0.0, 1.45, v_int);
+                        let is_sulfur = deep_sulfur_w >= deep_pale_w;
+                        let floor_h = if is_sulfur {
+                            sea + 7.5 + detail * 2.5
+                        } else {
+                            sea + 8.5 + detail * 3.0
+                        };
+                        let rim_h = height.max(mountain_h);
+                        height = lerp(rim_h, floor_h, slope_t);
+
+                        // Also frame with coastal ridge if the entire continent is painted Zone 7/8
+                        let zv = (deep_sulfur_w + deep_pale_w).clamp(0.0, 1.0);
+                        if v_ext < 0.01 && zv > 0.55 && best_land < 0.68 {
+                            let outer_cont_wall = smoothstep(0.14, 0.36, best_land)
+                                * (1.0 - smoothstep(0.42, 0.68, best_land))
+                                * zv;
+                            height = lerp(height, rim_h, outer_cont_wall);
+                        }
+
+                        if v_int >= 0.95 {
+                            if is_sulfur {
+                                in_sulfur_floor = true;
+                            } else {
+                                in_pale_floor = true;
+                            }
+                        } else if v_int > 0.08 {
+                            in_deep_valley_wall = true;
+                        }
                     }
                 }
             }
@@ -745,11 +779,11 @@ pub fn sample_macro_column(
     {
         let r_warp = simplex2(x / 320.0, z / 320.0, c_seed ^ 0x918) * 110.0;
         let rift = fbm_simplex((x + r_warp) / 1080.0, (z - r_warp) / 1080.0, c_seed ^ 0x919, 3, 2.0, 0.5).abs();
-        if rift < 0.082 {
-            let cut = 1.0 - smoothstep(0.025, 0.082, rift);
+        if rift < 0.12 {
+            let cut = 1.0 - smoothstep(0.03, 0.12, rift);
             let floor_h = sea + 9.0 + detail * 2.8;
             height = lerp(height, floor_h, cut);
-            if rift < 0.042 {
+            if rift < 0.048 {
                 let valley_pick = simplex2(x / 1800.0, z / 1800.0, seed ^ 0x921);
                 if valley_pick > 0.25 {
                     in_sulfur_floor = true;
@@ -955,7 +989,7 @@ pub fn sample_macro_column(
                 3 => {
                     if height >= sea + 1.5 {
                         biome = BiomeId::Badlands;
-                        material = if height > sea + 36.0 { MaterialId::Terracotta } else { MaterialId::RedSand };
+                        material = if height >= sea + 12.0 { MaterialId::Terracotta } else { MaterialId::RedSand };
                         vegetation = 5;
                     }
                 }

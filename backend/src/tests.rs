@@ -814,3 +814,148 @@ fn test_export_manifest_and_cleanup_helpers() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_canyon_strata_and_cliff_safe_caves() {
+    let res = 96_usize;
+    let mut mask = vec![0_u8; res * res];
+    let mut zones_valley = vec![1_u8; res * res]; // Plains surrounding the valley
+    let mut zones_canyon = vec![3_u8; res * res]; // Canyon (Zone 3)
+
+    for z in 0..res {
+        for x in 0..res {
+            let nx = (x as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            let nz = (z as f32 / (res - 1) as f32) * 2.0 - 1.0;
+            let d = (nx * nx + nz * nz).sqrt();
+            if d < 0.88 {
+                let w = ((0.88 - d) / 0.2).clamp(0.0, 1.0);
+                mask[z * res + x] = (w * 255.0).round() as u8;
+                if d < 0.25 {
+                    zones_valley[z * res + x] = 8; // Pale Garden valley at center
+                }
+            } else {
+                zones_canyon[z * res + x] = 0;
+            }
+        }
+    }
+
+    let mut valley_cont = ContinentRule {
+        id: "wide_valley".to_string(),
+        name: "Wide Rim Pale Valley".to_string(),
+        center_x: 0.0,
+        center_z: 0.0,
+        size_blocks: 4800.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.05,
+        max_elevation: 210.0,
+        climate: ContinentClimate::Auto,
+        rivers_enabled: false,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask)),
+        zones_b64: Some(encode_b64(&zones_valley)),
+        rivers_b64: None,
+        decoded: None,
+    };
+    valley_cont.hydrate();
+    assert!(valley_cont.decoded.as_ref().unwrap().has_painted_valley);
+
+    let mut canyon_cont = ContinentRule {
+        id: "canyon_test".to_string(),
+        name: "Cânions".to_string(),
+        center_x: 10_240.0,
+        center_z: 256.0,
+        size_blocks: 2400.0,
+        aspect_ratio: 1.0,
+        rotation_deg: 0.0,
+        coastline_roughness: 0.05,
+        max_elevation: 210.0,
+        climate: ContinentClimate::Badlands,
+        rivers_enabled: false,
+        river_density: 1.0,
+        river_width: 1.0,
+        river_depth: 5.0,
+        design_res: res as u16,
+        mask_b64: Some(encode_b64(&mask)),
+        zones_b64: Some(encode_b64(&zones_canyon)),
+        rivers_b64: None,
+        decoded: None,
+    };
+    canyon_cont.hydrate();
+
+    let dir = temp_dir("canyon_strata");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "CanyonAndRimTest".to_string(),
+            seed: Some(5555),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(320),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: Some(ContinentalRulesConfig {
+                enabled: true,
+                ocean_margin: 1800.0,
+                continents: vec![valley_cont, canyon_cont],
+            }),
+        })
+        .unwrap();
+
+    // Verify wide mountain rim outside the Pale Garden valley (radius 600..900 blocks around center 0,0)
+    // Radius of painted valley = 0.25 * 2400 = 600 blocks. At dx=650..850 (200m+ outside valley), rim must stay elevated!
+    let mut wide_rim_high_cols = 0;
+    for dx in (640..=860).step_by(20) {
+        let col = sample_macro_column(
+            dx,
+            0,
+            cfg.seed,
+            cfg.sea_level,
+            cfg.min_y,
+            cfg.max_y,
+            &cfg.macro_climate,
+            &cfg.continental_rules,
+        );
+        if col.height > cfg.sea_level as f32 + 45.0 {
+            wide_rim_high_cols += 1;
+        }
+    }
+    assert!(
+        wide_rim_high_cols >= 8,
+        "Expected wide elevated mountain rim over >200 blocks outside Pale valley, got {} cols",
+        wide_rim_high_cols
+    );
+
+    // Verify Pale Garden center is deep valley bottom
+    let center_col = sample_macro_column(
+        0,
+        0,
+        cfg.seed,
+        cfg.sea_level,
+        cfg.min_y,
+        cfg.max_y,
+        &cfg.macro_climate,
+        &cfg.continental_rules,
+    );
+    assert_eq!(center_col.biome, BiomeId::PaleGarden);
+    assert!(center_col.height < cfg.sea_level as f32 + 20.0);
+
+    // Export Canyon tile (20, 0) covering (10240..10751, 0..511) with aggressive 3D caves
+    let tile_canyon = TileData::generate_procedural(20, 0, &cfg);
+    let mut ug = UndergroundConfig::default();
+    ug.caves_enabled = true;
+    ug.cave_density = 0.75;
+    ug.surface_openings = true;
+    let mca = build_region_mca(&tile_canyon, cfg.min_y, cfg.max_y, cfg.seed, true, &ug).unwrap();
+    assert!(mca.len() > 8192);
+    assert!(
+        mca_contains_text(&mca, b"minecraft:orange_terracotta")
+            || mca_contains_text(&mca, b"minecraft:brown_terracotta"),
+        "Expected horizontal terracotta strata bands in exported Canyon .mca"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
