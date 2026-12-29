@@ -41,6 +41,33 @@ fn test_end_and_nether_biome_ids_round_trip() {
 }
 
 #[test]
+fn test_new_snow_and_giant_forest_biomes_are_classified_and_exportable() {
+    for (name, biome, mc_id) in [
+        ("snowy_plains", BiomeId::SnowyPlains, "minecraft:snowy_plains"),
+        (
+            "old_growth_birch_forest",
+            BiomeId::OldGrowthBirchForest,
+            "minecraft:old_growth_birch_forest",
+        ),
+        ("lush_caves", BiomeId::LushCaves, "minecraft:lush_caves"),
+        ("frozen_caves", BiomeId::FrozenCaves, "minecraft:snowy_slopes"),
+    ] {
+        assert_eq!(BiomeId::from_name(name), Some(biome));
+        assert_eq!(BiomeId::from_u16(biome as u16), biome);
+        assert_eq!(biome.mc_id(), mc_id);
+    }
+
+    assert_eq!(
+        crate::noise::classify_column(70.0, 62.0, 0.02, 0.6, false, 0.0).0,
+        BiomeId::SnowyPlains
+    );
+    assert_eq!(
+        crate::noise::classify_column(70.0, 62.0, 0.6, 0.85, false, 0.6).0,
+        BiomeId::OldGrowthBirchForest
+    );
+}
+
+#[test]
 fn test_erosion_brush_transfers_sediment_without_raising_the_peak() {
     let dir = temp_dir("erosion_brush");
     let mgr = WorldManager::new(dir.clone()).unwrap();
@@ -633,15 +660,35 @@ fn test_caves_and_ores_in_mca_export() {
         })
         .unwrap();
 
-    let tile = TileData::generate_procedural(0, 0, &cfg);
+    let mut tile = TileData::generate_procedural(0, 0, &cfg);
+    for z in 0..512 {
+        for x in 0..512 {
+            let idx = z * 512 + x;
+            tile.heights[idx] = 100.0;
+            tile.water_levels[idx] = cfg.min_y as f32;
+            tile.temperatures[idx] = if x < 256 { 0.5 } else { -0.2 };
+            tile.moistures[idx] = 0.9;
+            tile.biomes[idx] = if x < 256 {
+                BiomeId::Forest as u16
+            } else {
+                BiomeId::SnowyPlains as u16
+            };
+            tile.materials[idx] = MaterialId::Stone as u8;
+            tile.vegetation[idx] = 0;
+        }
+    }
     let mut ug = UndergroundConfig::default();
     ug.caves_enabled = true;
-    ug.cave_density = 0.65;
+    ug.cave_density = 1.0;
     ug.ores_enabled = true;
     ug.ores.diamond = 2.5;
     let mca = build_region_mca(&tile, cfg.min_y, cfg.max_y, cfg.seed, true, &ug).unwrap();
     assert!(mca.len() > 8192);
     assert_eq!(mca.len() % 4096, 0);
+    assert!(mca_contains_text(&mca, b"minecraft:lush_caves"));
+    assert!(mca_contains_text(&mca, b"minecraft:snowy_slopes"));
+    assert!(mca_contains_text(&mca, b"minecraft:packed_ice"));
+    assert!(mca_contains_text(&mca, b"minecraft:moss_block"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

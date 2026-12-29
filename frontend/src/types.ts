@@ -304,6 +304,10 @@ export const BIOMES: BiomeMeta[] = [
   { id: 31, key: 'pale_garden', label: 'Pale Garden', rgb: [116, 126, 120] },
   { id: 32, key: 'the_end', label: 'The End', rgb: [106, 76, 147] },
   { id: 33, key: 'nether_wastes', label: 'Nether (Planícies do Nether)', rgb: [164, 61, 43] },
+  { id: 34, key: 'snowy_plains', label: 'Planície Nevada', rgb: [218, 230, 241] },
+  { id: 35, key: 'old_growth_birch_forest', label: 'Bosque Ancestral', rgb: [55, 111, 62] },
+  { id: 36, key: 'lush_caves', label: 'Cavernas Exuberantes', rgb: [52, 135, 92] },
+  { id: 37, key: 'frozen_caves', label: 'Cavernas Geladas', rgb: [154, 205, 232] },
 ];
 
 export const MATERIALS = [

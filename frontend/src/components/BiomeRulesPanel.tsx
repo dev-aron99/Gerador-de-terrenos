@@ -19,7 +19,13 @@ const DEFAULT_RULE: BiomeGenerationRule = {
 };
 
 const FORMABLE_BIOMES = BIOMES.filter(
-  (biome) => biome.id <= 25 || biome.id === 28 || biome.id === 30 || biome.id === 31
+  (biome) =>
+    biome.id <= 25 ||
+    biome.id === 28 ||
+    biome.id === 30 ||
+    biome.id === 31 ||
+    biome.id === 34 ||
+    biome.id === 35
 );
 
 export const BiomeRulesPanel: React.FC<BiomeRulesPanelProps> = ({

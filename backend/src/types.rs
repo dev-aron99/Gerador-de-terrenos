@@ -107,6 +107,10 @@ pub enum BiomeId {
     PaleGarden = 31,
     TheEnd = 32,
     NetherWastes = 33,
+    SnowyPlains = 34,
+    OldGrowthBirchForest = 35,
+    LushCaves = 36,
+    FrozenCaves = 37,
 }
 
 impl BiomeId {
@@ -146,6 +150,10 @@ impl BiomeId {
             31 => Self::PaleGarden,
             32 => Self::TheEnd,
             33 => Self::NetherWastes,
+            34 => Self::SnowyPlains,
+            35 => Self::OldGrowthBirchForest,
+            36 => Self::LushCaves,
+            37 => Self::FrozenCaves,
             _ => Self::Plains,
         }
     }
@@ -187,6 +195,10 @@ impl BiomeId {
             "pale_garden" => Some(Self::PaleGarden),
             "the_end" => Some(Self::TheEnd),
             "nether_wastes" | "nether" => Some(Self::NetherWastes),
+            "snowy_plains" => Some(Self::SnowyPlains),
+            "old_growth_birch_forest" => Some(Self::OldGrowthBirchForest),
+            "lush_caves" => Some(Self::LushCaves),
+            "frozen_caves" | "ice_caves" => Some(Self::FrozenCaves),
             _ => None,
         }
     }
@@ -227,6 +239,10 @@ impl BiomeId {
             Self::PaleGarden => "minecraft:pale_garden",
             Self::TheEnd => "minecraft:the_end",
             Self::NetherWastes => "minecraft:nether_wastes",
+            Self::SnowyPlains => "minecraft:snowy_plains",
+            Self::OldGrowthBirchForest => "minecraft:old_growth_birch_forest",
+            Self::LushCaves => "minecraft:lush_caves",
+            Self::FrozenCaves => "minecraft:snowy_slopes",
         }
     }
 
@@ -266,6 +282,10 @@ impl BiomeId {
             Self::PaleGarden => [116, 126, 120],
             Self::TheEnd => [106, 76, 147],
             Self::NetherWastes => [164, 61, 43],
+            Self::SnowyPlains => [218, 230, 241],
+            Self::OldGrowthBirchForest => [55, 111, 62],
+            Self::LushCaves => [52, 135, 92],
+            Self::FrozenCaves => [154, 205, 232],
         }
     }
 }

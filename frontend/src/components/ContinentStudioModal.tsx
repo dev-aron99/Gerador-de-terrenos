@@ -589,10 +589,12 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
 
         {/* Body */}
         <div className={`flex-1 min-h-0 overflow-y-auto p-4 grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_250px] gap-4 ${
-          isFullscreen ? 'lg:grid-cols-[300px_minmax(0,1fr)_300px]' : ''
+          isFullscreen
+            ? 'overflow-y-auto lg:overflow-hidden lg:grid-cols-[250px_minmax(0,1fr)_250px] lg:gap-3 lg:p-3'
+            : ''
         }`}>
           {/* Left Column: Silhouette + Brush + Quick Shapes */}
-          <div className="flex flex-col gap-3">
+          <div className={`flex flex-col gap-3 ${isFullscreen ? 'lg:min-h-0 lg:overflow-y-auto lg:pr-1' : ''}`}>
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Waves className="w-3.5 h-3.5 text-cyan-400" /> 1. Desenhar Silhueta &amp; Rios
@@ -740,7 +742,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
           </div>
 
           {/* Center Column: Interactive 96x96 Canvas */}
-          <div className="flex min-w-0 flex-col items-center justify-center gap-2">
+          <div className={`flex min-w-0 flex-col items-center justify-center gap-2 ${isFullscreen ? 'lg:min-h-0' : ''}`}>
             <div className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-[11px] text-slate-300">
               <button
                 type="button"
@@ -775,15 +777,19 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
               </button>
               <span className="hidden sm:inline text-slate-500">Use a roda do mouse para ajustar</span>
             </div>
-            <div className="relative w-full min-w-0 overflow-auto rounded-xl border-2 border-slate-700 bg-slate-950 p-1 shadow-inner">
+            <div className={`relative w-full min-w-0 overflow-auto rounded-xl border-2 border-slate-700 bg-slate-950 p-1 shadow-inner ${
+              isFullscreen ? 'lg:min-h-0 lg:flex-1' : ''
+            }`}>
               <canvas
                 ref={canvasRef}
                 width={CANVAS_PX}
                 height={CANVAS_PX}
                 style={{
-                  width: `${(isFullscreen ? 700 : 500) * canvasZoom}px`,
+                  width: `${(isFullscreen ? 900 : 500) * canvasZoom}px`,
                   height: 'auto',
                   aspectRatio: '1 / 1',
+                  maxWidth: isFullscreen ? 'none' : '100%',
+                  maxHeight: isFullscreen ? 'calc(100vh - 180px)' : undefined,
                 }}
                 className="rounded-lg cursor-crosshair touch-none block"
                 onWheel={(e) => {
@@ -825,7 +831,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
               />
             </div>
 
-            <div className="w-full max-w-[508px] flex items-center justify-between text-[11px] text-slate-400 px-1">
+            <div className={`w-full ${isFullscreen ? 'max-w-none' : 'max-w-[508px]'} flex items-center justify-between text-[11px] text-slate-400 px-1`}>
               <span>
                 Área de terra: <b className="text-emerald-300">{stats.landPct}%</b> do quadrado
               </span>
@@ -841,7 +847,7 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
           </div>
 
           {/* Right Column: Terrain / Noise Regions */}
-          <div className="flex flex-col gap-3">
+          <div className={`flex flex-col gap-3 ${isFullscreen ? 'lg:min-h-0 lg:overflow-y-auto lg:pr-1' : ''}`}>
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-amber-400" /> 2. Pintar Regiões & Biomas

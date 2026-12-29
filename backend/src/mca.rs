@@ -208,6 +208,9 @@ enum BlockKind {
     LightGrayTerracotta,
     Sandstone,
     RedSandstone,
+    RootedDirt,
+    HangingRoots,
+    SporeBlossom,
 }
 
 impl BlockKind {
@@ -289,6 +292,9 @@ impl BlockKind {
             Self::LightGrayTerracotta => "minecraft:light_gray_terracotta",
             Self::Sandstone => "minecraft:sandstone",
             Self::RedSandstone => "minecraft:red_sandstone",
+            Self::RootedDirt => "minecraft:rooted_dirt",
+            Self::HangingRoots => "minecraft:hanging_roots",
+            Self::SporeBlossom => "minecraft:spore_blossom",
         }
     }
 }
@@ -357,16 +363,19 @@ fn material_to_block(mat: MaterialId) -> BlockKind {
 
 fn tree_blocks_for_biome(biome: BiomeId) -> (BlockKind, BlockKind, i32) {
     match biome {
-        BiomeId::BirchForest => (BlockKind::BirchLog, BlockKind::BirchLeaves, 6),
-        BiomeId::Taiga | BiomeId::SnowyTaiga | BiomeId::OldGrowthPineTaiga => {
-            (BlockKind::SpruceLog, BlockKind::SpruceLeaves, 7)
+        BiomeId::BirchForest | BiomeId::OldGrowthBirchForest => {
+            (BlockKind::BirchLog, BlockKind::BirchLeaves, 9)
         }
-        BiomeId::CherryGrove => (BlockKind::CherryLog, BlockKind::CherryLeaves, 5),
-        BiomeId::Jungle | BiomeId::BambooJungle => (BlockKind::JungleLog, BlockKind::JungleLeaves, 9),
-        BiomeId::Savanna => (BlockKind::AcaciaLog, BlockKind::AcaciaLeaves, 5),
-        BiomeId::DarkForest => (BlockKind::DarkOakLog, BlockKind::DarkOakLeaves, 5),
-        BiomeId::PaleGarden => (BlockKind::PaleOakLog, BlockKind::PaleOakLeaves, 6),
-        _ => (BlockKind::OakLog, BlockKind::OakLeaves, 5),
+        BiomeId::Taiga | BiomeId::SnowyTaiga | BiomeId::OldGrowthPineTaiga => {
+            (BlockKind::SpruceLog, BlockKind::SpruceLeaves, 10)
+        }
+        BiomeId::SnowyPlains => (BlockKind::SpruceLog, BlockKind::SpruceLeaves, 8),
+        BiomeId::CherryGrove => (BlockKind::CherryLog, BlockKind::CherryLeaves, 8),
+        BiomeId::Jungle | BiomeId::BambooJungle => (BlockKind::JungleLog, BlockKind::JungleLeaves, 12),
+        BiomeId::Savanna => (BlockKind::AcaciaLog, BlockKind::AcaciaLeaves, 8),
+        BiomeId::DarkForest => (BlockKind::DarkOakLog, BlockKind::DarkOakLeaves, 8),
+        BiomeId::PaleGarden => (BlockKind::PaleOakLog, BlockKind::PaleOakLeaves, 9),
+        _ => (BlockKind::OakLog, BlockKind::OakLeaves, 7),
     }
 }
 
@@ -622,16 +631,16 @@ fn build_chunk_nbt(
         }
     }
 
-    // Place deterministic trees inside chunk interior [2..14) so crowns never clip chunk borders
+    // Keep full crowns inside each chunk so neighboring chunk generation stays deterministic.
     if include_vegetation {
-        for lz in 2..14 {
-            for lx in 2..14 {
+        for lz in 3..13 {
+            for lx in 3..13 {
                 let tx_x = base_bx + lx;
                 let tz_z = base_bz + lz;
                 let tidx = tz_z * TILE_SIZE + tx_x;
                 let surf_y = tile.heights[tidx].round() as i32;
                 let water_y = tile.water_levels[tidx].round() as i32;
-                if water_y > surf_y || surf_y + 12 >= world_max_y || col_drop[lz * 16 + lx] >= 2 {
+                if water_y > surf_y || surf_y + 28 >= world_max_y || col_drop[lz * 16 + lx] >= 2 {
                     continue;
                 }
                 let mat = MaterialId::from_u8(tile.materials[tidx]);
@@ -653,20 +662,48 @@ fn build_chunk_nbt(
                 let wx = tile.tx * TILE_SIZE as i32 + tx_x as i32;
                 let wz = tile.tz * TILE_SIZE as i32 + tz_z as i32;
                 let h = hash2d(wx as i64, wz as i64, seed ^ 0x7711);
-                // Tree probability scales with vegetation_density (max ~1 tree per 22 blocks in dense jungle)
+                let biome = BiomeId::from_u16(tile.biomes[tidx]);
+                let is_giant = biome == BiomeId::OldGrowthBirchForest;
+                if is_giant && (lx > 10 || lz > 10) {
+                    continue;
+                }
                 let threshold = (veg * 110) / 255;
                 if (h % 2400) < threshold {
-                    let biome = BiomeId::from_u16(tile.biomes[tidx]);
+                    if blocks[((surf_y + 1 - world_min_y) as usize * 16 + lz) * 16 + lx]
+                        != BlockKind::Air
+                    {
+                        continue;
+                    }
                     let (log, leaves, base_h) = tree_blocks_for_biome(biome);
-                    let trunk_h = base_h + ((h >> 8) % 3) as i32;
+                    let trunk_h = if is_giant {
+                        15 + ((h >> 8) % 8) as i32
+                    } else {
+                        base_h + ((h >> 8) % 4) as i32
+                    };
 
-                    for dy in 1..=trunk_h {
-                        let y_off = (surf_y + dy - world_min_y) as usize;
-                        blocks[(y_off * 16 + lz) * 16 + lx] = log;
+                    if is_giant {
+                        for dy in 1..=trunk_h {
+                            let y_off = (surf_y + dy - world_min_y) as usize;
+                            for dz in 0..2 {
+                                for dx in 0..2 {
+                                    blocks[(y_off * 16 + lz + dz) * 16 + lx + dx] = log;
+                                }
+                            }
+                        }
+                    } else {
+                        for dy in 1..=trunk_h {
+                            let y_off = (surf_y + dy - world_min_y) as usize;
+                            blocks[(y_off * 16 + lz) * 16 + lx] = log;
+                        }
                     }
                     let top = surf_y + trunk_h;
-                    for dy in -2..=1_i32 {
-                        let r: i32 = if dy == 1 { 1 } else { 2 };
+                    let crown_layers: &[(i32, i32)] = if is_giant {
+                        &[(-5, 1), (-4, 2), (-3, 3), (-2, 4), (-1, 4), (0, 3), (1, 2), (2, 1)]
+                    } else {
+                        &[(-3, 1), (-2, 2), (-1, 3), (0, 3), (1, 2), (2, 1)]
+                    };
+                    let trunk_offset = if is_giant { 1 } else { 0 };
+                    for &(dy, r) in crown_layers {
                         let cy = top + dy;
                         if cy < world_min_y || cy >= world_max_y {
                             continue;
@@ -677,8 +714,8 @@ fn build_chunk_nbt(
                                 if dx.abs() == r && dz.abs() == r && dy != -1 {
                                     continue;
                                 }
-                                let nx = lx as i32 + dx;
-                                let nz = lz as i32 + dz;
+                                let nx = lx as i32 + dx + trunk_offset;
+                                let nz = lz as i32 + dz + trunk_offset;
                                 if nx >= 0 && nx < 16 && nz >= 0 && nz < 16 {
                                     let b_idx = (y_off * 16 + nz as usize) * 16 + nx as usize;
                                     if blocks[b_idx] == BlockKind::Air {
@@ -821,6 +858,76 @@ fn build_chunk_nbt(
                             BlockKind::YellowConcretePowder => BlockKind::YellowTerracotta,
                             other => other,
                         };
+                    }
+                }
+
+                // Add cave-specific floor and ceiling details after carving.
+                for lz in 0..CHUNK_SIZE {
+                    for lx in 0..CHUNK_SIZE {
+                        let col_idx = lz * 16 + lx;
+                        let tx_x = base_bx + lx;
+                        let tz_z = base_bz + lz;
+                        let tidx = tz_z * TILE_SIZE + tx_x;
+                        let temperature = tile.temperatures[tidx];
+                        let moisture = tile.moistures[tidx];
+                        let lush = temperature > 0.05 && moisture > 0.68;
+                        let frozen = temperature < 0.05;
+                        if (!lush && !frozen) || col_water_y[col_idx] > col_solid_y[col_idx] {
+                            continue;
+                        }
+
+                        let wx = tile.tx * TILE_SIZE as i32 + tx_x as i32;
+                        let wz = tile.tz * TILE_SIZE as i32 + tz_z as i32;
+                        let max_carve_y = (col_solid_y[col_idx] - if underground.surface_openings { 2 } else { 9 })
+                            .min(world_max_y - 2);
+                        for y in (world_min_y + 3)..=max_carve_y {
+                            let y_off = (y - world_min_y) as usize;
+                            let cave_idx = (y_off * 16 + lz) * 16 + lx;
+                            if blocks[cave_idx] != BlockKind::Air {
+                                continue;
+                            }
+                            let below_idx = ((y_off - 1) * 16 + lz) * 16 + lx;
+                            let above_idx = ((y_off + 1) * 16 + lz) * 16 + lx;
+                            let detail_hash = hash2d(wx as i64, (wz as i64).wrapping_add(y as i64), seed ^ 0xCAFE);
+
+                            if lush {
+                                if matches!(blocks[below_idx], BlockKind::Stone | BlockKind::Deepslate)
+                                    && detail_hash % 5 == 0
+                                {
+                                    blocks[below_idx] = if detail_hash % 15 == 0 {
+                                        BlockKind::Clay
+                                    } else {
+                                        BlockKind::MossBlock
+                                    };
+                                }
+                                if matches!(blocks[above_idx], BlockKind::Stone | BlockKind::Deepslate)
+                                    && detail_hash % 41 == 0
+                                {
+                                    blocks[cave_idx] = if detail_hash % 82 == 0 {
+                                        BlockKind::SporeBlossom
+                                    } else {
+                                        BlockKind::HangingRoots
+                                    };
+                                }
+                            } else if matches!(blocks[below_idx], BlockKind::Stone | BlockKind::Deepslate)
+                                && detail_hash % 4 == 0
+                            {
+                                blocks[below_idx] = if detail_hash % 20 == 0 {
+                                    BlockKind::PackedIce
+                                } else {
+                                    BlockKind::Ice
+                                };
+                                if detail_hash % 29 == 0 {
+                                    let spike_height = 1 + ((detail_hash >> 8) % 3) as usize;
+                                    for rise in 0..spike_height {
+                                        let spike_idx = cave_idx + rise * 256;
+                                        if y + rise as i32 <= max_carve_y && blocks[spike_idx] == BlockKind::Air {
+                                            blocks[spike_idx] = BlockKind::PackedIce;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -976,7 +1083,33 @@ fn build_chunk_nbt(
         for _by in 0..4 {
             for bz in 0..4 {
                 for bx in 0..4 {
-                    let biome = col_biome[(bz * 4) * 16 + (bx * 4)];
+                    let sample_x = bx * 4 + 2;
+                    let sample_z = bz * 4 + 2;
+                    let col_idx = sample_z * 16 + sample_x;
+                    let tidx = (base_bz + sample_z) * TILE_SIZE + base_bx + sample_x;
+                    let y = sec_base_y + (by * 4) as i32 + 2;
+                    let cave_idx = if y >= world_min_y && y < world_max_y {
+                        Some((((y - world_min_y) as usize * 16 + sample_z) * 16) + sample_x)
+                    } else {
+                        None
+                    };
+                    let is_cave = y < col_solid_y[col_idx] - 4
+                        && cave_idx.is_some_and(|idx| {
+                            matches!(
+                                blocks[idx],
+                                BlockKind::Air | BlockKind::HangingRoots | BlockKind::SporeBlossom
+                            )
+                        });
+                    let biome = if is_cave && tile.temperatures[tidx] < 0.05 {
+                        BiomeId::FrozenCaves
+                    } else if is_cave
+                        && tile.temperatures[tidx] > 0.05
+                        && tile.moistures[tidx] > 0.68
+                    {
+                        BiomeId::LushCaves
+                    } else {
+                        col_biome[col_idx]
+                    };
                     let key = biome as u16;
                     let idx = if let Some(&id) = b_map.get(&key) {
                         id

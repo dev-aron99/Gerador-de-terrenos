@@ -11,9 +11,9 @@ Editor 3D online em **Rust + React/Three.js** para criação de terrenos persona
   3. Aplique algoritmos de ruído (`Ridged`, `Simplex`, `Perlin`, `Billow`, `Voronoi`) com *Domain Warping* e modos de mistura.
   4. Suavize e harmonize as bordas com transformada de distância (SDF) e passes gaussianos para transição natural com o terreno ao redor.
 - **Pincéis 3D em Tempo Real**: Elevar, Rebaixar, Nivelar, Suavizar, Erosão Térmica, Ruído 3D, Temperatura, Umidade, Vegetação, Bioma, Superfície e Água.
-- **Biomas Minecraft**: Inclui pintura e exportação de biomas como The End e Nether Wastes.
+- **Biomas Minecraft**: Inclui planícies nevadas, bosque ancestral de bétulas, cavernas exuberantes e cavernas geladas, além de pintura e exportação de biomas como The End e Nether Wastes. As cavernas geladas usam o bioma vanilla `snowy_slopes` para manter compatibilidade com Minecraft sem datapacks extras.
 - **Regras por Bioma**: Ajuste a escala e a intensidade do ruído de relevo, além da frequência, largura, profundidade e intensidade de escavação dos rios.
-- **Exportador Minecraft Java 1.21+ (`.mca` + `level.dat` + Datapack + `.zip`)**: Gera regiões Anvil reais com estratificação geológica, biomas 3D, árvores procedurais por bioma e datapack opcional para limites de altura customizados (até `Y=1024`).
+- **Exportador Minecraft Java 1.21+ (`.mca` + `level.dat` + Datapack + `.zip`)**: Gera regiões Anvil reais com estratificação geológica, biomas 3D, cavernas decoradas por clima, árvores procedurais maiores (incluindo árvores gigantes no bosque ancestral) e datapack opcional para limites de altura customizados (até `Y=1024`).
 
 ## Rodando Localmente (Desenvolvimento)
 

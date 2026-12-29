@@ -1247,9 +1247,13 @@ pub fn classify_column(
     // Standard land biomes by temperature & moisture
     if temperature < 0.08 {
         if moisture > 0.45 {
-            (BiomeId::SnowyTaiga, MaterialId::SnowBlock, 130)
+            if moisture > 0.72 {
+                (BiomeId::SnowyTaiga, MaterialId::SnowBlock, 130)
+            } else {
+                (BiomeId::SnowyPlains, MaterialId::SnowBlock, 35)
+            }
         } else {
-            (BiomeId::SnowySlopes, MaterialId::SnowBlock, 25)
+            (BiomeId::SnowyPlains, MaterialId::SnowBlock, 30)
         }
     } else if temperature < 0.38 {
         if moisture > 0.68 {
@@ -1260,7 +1264,9 @@ pub fn classify_column(
             (BiomeId::Meadow, MaterialId::GrassBlock, 55)
         }
     } else if temperature < 0.88 {
-        if moisture > 0.78 && alt < 14.0 {
+        if moisture > 0.76 && variation > 0.42 {
+            (BiomeId::OldGrowthBirchForest, MaterialId::Podzol, 205)
+        } else if moisture > 0.78 && alt < 14.0 {
             (BiomeId::Swamp, MaterialId::GrassBlock, 120)
         } else if moisture > 0.68 {
             if variation > 0.18 {
