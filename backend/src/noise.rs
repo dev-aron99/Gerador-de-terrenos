@@ -1,7 +1,8 @@
 use crate::types::{
-    BiomeId, ContinentClimate, ContinentRule, ContinentalRulesConfig, MacroClimateConfig,
-    MaterialId, NoiseOpSpec, NoiseType,
+    BiomeId, BiomeGenerationRule, ContinentClimate, ContinentRule, ContinentalRulesConfig,
+    MacroClimateConfig, MaterialId, NoiseOpSpec, NoiseType,
 };
+use std::collections::BTreeMap;
 
 #[inline]
 pub fn splitmix64(mut x: u64) -> u64 {
@@ -413,6 +414,30 @@ pub fn sample_macro_column(
     cfg: &MacroClimateConfig,
     continental_rules: &ContinentalRulesConfig,
 ) -> ColumnSample {
+    sample_macro_column_with_biome_rules(
+        wx,
+        wz,
+        seed,
+        sea_level,
+        min_y,
+        max_y,
+        cfg,
+        continental_rules,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn sample_macro_column_with_biome_rules(
+    wx: i32,
+    wz: i32,
+    seed: u64,
+    sea_level: i32,
+    min_y: i32,
+    max_y: i32,
+    cfg: &MacroClimateConfig,
+    continental_rules: &ContinentalRulesConfig,
+    biome_rules: &BTreeMap<u16, BiomeGenerationRule>,
+) -> ColumnSample {
     let x = wx as f32;
     let z = wz as f32;
 
@@ -797,7 +822,7 @@ pub fn sample_macro_column(
     }
 
     // Determine effective per-continent & per-biome river settings
-    let (rivers_enabled, r_density, r_width, r_depth, r_seed) = if let Some((c, _)) = best_continent {
+    let (rivers_enabled, mut r_density, mut r_width, mut r_depth, r_seed) = if let Some((c, _)) = best_continent {
         (
             c.rivers_enabled,
             c.river_density.clamp(0.0, 2.0),
@@ -835,6 +860,83 @@ pub fn sample_macro_column(
     let is_canyon_dom = zone_weights[3] > 0.45
         || best_continent.is_some_and(|(c, _)| c.climate == ContinentClimate::Badlands && !has_custom_zones);
     let is_lencois_dom = zone_weights[4] >= 0.35;
+
+    let formation_lapse = ((height - sea).max(0.0) / 180.0) * 0.75;
+    let mut formation_temperature = (pre_temp - formation_lapse).clamp(-0.6, 2.0);
+    let mut formation_moisture = pre_moist;
+    if let Some((c, land_w)) = best_continent {
+        let climate_blend = smoothstep(0.08, 0.55, land_w);
+        if climate_blend > 0.0 {
+            let target_climate = match c.climate {
+                ContinentClimate::Auto => None,
+                ContinentClimate::Temperate => Some((0.62 - formation_lapse * 0.65, 0.55)),
+                ContinentClimate::Frozen => Some((-0.25 - formation_lapse * 0.4, 0.55)),
+                ContinentClimate::Desert => Some((1.45 - formation_lapse * 0.5, 0.15)),
+                ContinentClimate::Tropical => Some((1.25 - formation_lapse * 0.5, 0.88)),
+                ContinentClimate::Badlands => Some((1.35 - formation_lapse * 0.4, 0.22)),
+                ContinentClimate::CherryHighlands => {
+                    Some((0.55 - formation_lapse * 0.35, 0.66))
+                }
+                ContinentClimate::Volcanic => Some((1.55 - formation_lapse * 0.25, 0.18)),
+                ContinentClimate::PaleValleys => Some((0.46 - formation_lapse * 0.4, 0.72)),
+            };
+            if let Some((target_temp, target_moisture)) = target_climate {
+                formation_temperature = lerp(
+                    formation_temperature,
+                    target_temp + climate_temp * 0.22,
+                    climate_blend,
+                )
+                .clamp(-0.6, 2.0);
+                formation_moisture = lerp(
+                    formation_moisture,
+                    target_moisture + raw_moist * 0.15,
+                    climate_blend,
+                )
+                .clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    let formation_biome = if in_sulfur_floor {
+        BiomeId::SulfurBasin
+    } else if in_pale_floor {
+        BiomeId::PaleGarden
+    } else if in_deep_valley_wall {
+        BiomeId::StonyPeaks
+    } else if is_volcanic_dom && height >= sea + 0.5 {
+        BiomeId::VolcanicPeaks
+    } else if is_canyon_dom {
+        BiomeId::Badlands
+    } else if is_lencois_dom {
+        BiomeId::Desert
+    } else {
+        classify_column(
+            height,
+            sea,
+            formation_temperature,
+            formation_moisture,
+            false,
+            detail,
+        )
+        .0
+    };
+    let biome_rule = biome_rules.get(&(formation_biome as u16));
+    let mut river_intensity = 1.0_f32;
+    if let Some(rule) = biome_rule {
+        let noise_scale = rule.noise_scale.clamp(64.0, 20_000.0);
+        if rule.noise_intensity > 0.0 {
+            let biome_seed = seed
+                ^ (formation_biome as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ 0xB10;
+            let biome_noise =
+                fbm_simplex(x / noise_scale, z / noise_scale, biome_seed, 4, 2.0, 0.5);
+            height += biome_noise * rule.noise_intensity.clamp(0.0, 64.0);
+        }
+        r_density = (r_density * rule.river_frequency.clamp(0.0, 4.0)).clamp(0.0, 4.0);
+        r_width = (r_width * rule.river_width.clamp(0.0, 4.0)).clamp(0.0, 8.0);
+        r_depth = (r_depth * rule.river_depth.clamp(0.0, 4.0)).clamp(2.0, 24.0);
+        river_intensity = rule.river_intensity.clamp(0.0, 4.0);
+    }
 
     let (biome_w_mult, max_carve_alt, depth_mult) = if is_lencois_dom {
         (0.0_f32, 40.0_f32, 1.0_f32)
@@ -884,7 +986,7 @@ pub fn sample_macro_column(
         }
     }
 
-    let river_factor = proc_river.max(manual_river);
+    let river_factor = (proc_river.max(manual_river) * river_intensity).clamp(0.0, 1.0);
     let mut is_lava_river = false;
 
     if on_land && river_factor > 0.01 && height < sea + max_carve_alt && !in_deep_valley_wall {

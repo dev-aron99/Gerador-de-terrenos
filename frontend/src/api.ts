@@ -1,5 +1,6 @@
 import type {
   AreaOperationRequest,
+  BiomeGenerationRules,
   BrushStrokeRequest,
   ContinentalRulesConfig,
   ExportJobStatus,
@@ -67,6 +68,17 @@ export const api = {
         continental_rules: continentalRules,
         clear_edited_tiles: clearEditedTiles,
       }),
+    });
+    return data.world;
+  },
+
+  async updateBiomeRules(
+    worldId: string,
+    biomeRules: BiomeGenerationRules
+  ): Promise<WorldConfig> {
+    const data = await jsonFetch<{ world: WorldConfig }>(apiUrl(`/worlds/${worldId}/biome-rules`), {
+      method: 'PUT',
+      body: JSON.stringify({ biome_rules: biomeRules }),
     });
     return data.world;
   },

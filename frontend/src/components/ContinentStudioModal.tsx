@@ -10,22 +10,26 @@ import {
   Droplets,
   Eraser,
   Layers,
+  Maximize2,
   Mountain,
+  Minimize2,
   RotateCcw,
   Save,
   Sparkles,
   Trash2,
   Waves,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 
 const DESIGN_RES = 96;
-const CANVAS_PX = 528;
+const CANVAS_PX = 768;
 
 interface ContinentStudioModalProps {
   continent: ContinentRule;
   busy: boolean;
-  onClose: () => void;
+  onClose: (updated: ContinentRule) => void;
   onSave: (updated: ContinentRule, dive3d: boolean) => Promise<void>;
 }
 
@@ -181,6 +185,8 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
   const [brushRadius, setBrushRadius] = useState(7);
   const [softness, setSoftness] = useState(0.55);
   const [showZonesOverlay, setShowZonesOverlay] = useState(true);
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<{
     gx: number;
     gz: number;
@@ -421,9 +427,8 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
               rivers[idx] = 0;
             }
           } else if (tool === 'river') {
-            if (mask[idx] > 10 && norm <= 0.9) {
-              const target = Math.round(255 * Math.max(smooth, 0.35));
-              rivers[idx] = Math.max(rivers[idx], target);
+            if (mask[idx] > 10 && norm <= 1) {
+              rivers[idx] = Math.round(255 * smooth);
             }
           } else if (tool === 'zone') {
             // Paint terrain zone only inside existing land silhouette
@@ -525,11 +530,16 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
     };
   };
 
+  const closeWithDraft = () => onClose(buildUpdatedRule(false));
   const blocksPerCell = Math.round(continent.size_blocks / DESIGN_RES);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-4">
-      <div className="w-full max-w-5xl max-h-[94vh] flex flex-col rounded-xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden">
+    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm ${isFullscreen ? '' : 'p-4'}`}>
+      <div className={`flex flex-col bg-slate-900 shadow-2xl overflow-hidden ${
+        isFullscreen
+          ? 'w-full h-full max-w-none max-h-none rounded-none border-0'
+          : 'w-full max-w-5xl max-h-[94vh] rounded-xl border border-slate-700'
+      }`}>
         {/* Header */}
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
           <div className="flex items-center gap-3">
@@ -559,17 +569,28 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
               {Math.round(continent.size_blocks).toLocaleString('pt-BR')} bl (~{blocksPerCell} bl/px)
             </span>
             <button
-              onClick={onClose}
+              onClick={closeWithDraft}
               className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-              title="Fechar"
+              title="Salvar rascunho e fechar"
             >
               <X className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((value) => !value)}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              title={isFullscreen ? 'Sair da tela cheia' : 'Desenhar em tela cheia'}
+              aria-label={isFullscreen ? 'Sair da tela cheia' : 'Desenhar em tela cheia'}
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
           </div>
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 grid grid-cols-1 lg:grid-cols-[270px_1fr_250px] gap-4">
+        <div className={`flex-1 min-h-0 overflow-y-auto p-4 grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_250px] gap-4 ${
+          isFullscreen ? 'lg:grid-cols-[300px_minmax(0,1fr)_300px]' : ''
+        }`}>
           {/* Left Column: Silhouette + Brush + Quick Shapes */}
           <div className="flex flex-col gap-3">
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2">
@@ -719,14 +740,58 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
           </div>
 
           {/* Center Column: Interactive 96x96 Canvas */}
-          <div className="flex flex-col items-center justify-center gap-2">
-            <div className="relative rounded-xl border-2 border-slate-700 bg-slate-950 p-1 shadow-inner">
+          <div className="flex min-w-0 flex-col items-center justify-center gap-2">
+            <div className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-[11px] text-slate-300">
+              <button
+                type="button"
+                onClick={() => setCanvasZoom((zoom) => Math.max(0.5, Math.round((zoom - 0.1) * 10) / 10))}
+                disabled={canvasZoom <= 0.5}
+                className="rounded p-1 hover:bg-slate-800 disabled:opacity-40"
+                title="Diminuir zoom"
+                aria-label="Diminuir zoom"
+              >
+                <ZoomOut className="h-4 w-4" />
+              </button>
+              <input
+                type="range"
+                min={0.5}
+                max={3}
+                step={0.1}
+                value={canvasZoom}
+                onChange={(e) => setCanvasZoom(Number(e.target.value))}
+                className="w-28 accent-cyan-400"
+                aria-label="Zoom do mapa"
+              />
+              <span className="w-10 text-center font-mono">{Math.round(canvasZoom * 100)}%</span>
+              <button
+                type="button"
+                onClick={() => setCanvasZoom((zoom) => Math.min(3, Math.round((zoom + 0.1) * 10) / 10))}
+                disabled={canvasZoom >= 3}
+                className="rounded p-1 hover:bg-slate-800 disabled:opacity-40"
+                title="Aumentar zoom"
+                aria-label="Aumentar zoom"
+              >
+                <ZoomIn className="h-4 w-4" />
+              </button>
+              <span className="hidden sm:inline text-slate-500">Use a roda do mouse para ajustar</span>
+            </div>
+            <div className="relative w-full min-w-0 overflow-auto rounded-xl border-2 border-slate-700 bg-slate-950 p-1 shadow-inner">
               <canvas
                 ref={canvasRef}
                 width={CANVAS_PX}
                 height={CANVAS_PX}
-                style={{ width: 'min(100%, 500px)', height: 'auto', aspectRatio: '1 / 1' }}
+                style={{
+                  width: `${(isFullscreen ? 700 : 500) * canvasZoom}px`,
+                  height: 'auto',
+                  aspectRatio: '1 / 1',
+                }}
                 className="rounded-lg cursor-crosshair touch-none block"
+                onWheel={(e) => {
+                  e.preventDefault();
+                  setCanvasZoom((zoom) =>
+                    Math.max(0.5, Math.min(3, Math.round((zoom + (e.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10))
+                  );
+                }}
                 onPointerDown={(e) => {
                   e.currentTarget.setPointerCapture(e.pointerId);
                   pushHistory();
@@ -844,10 +909,10 @@ export const ContinentStudioModal: React.FC<ContinentStudioModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={closeWithDraft}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
             >
-              Cancelar
+              Salvar rascunho e fechar
             </button>
             <button
               type="button"

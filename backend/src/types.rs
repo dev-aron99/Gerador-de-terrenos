@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const TILE_SIZE: usize = 512;
@@ -104,6 +105,8 @@ pub enum BiomeId {
     LavaRiver = 29,
     SulfurBasin = 30,
     PaleGarden = 31,
+    TheEnd = 32,
+    NetherWastes = 33,
 }
 
 impl BiomeId {
@@ -141,6 +144,8 @@ impl BiomeId {
             29 => Self::LavaRiver,
             30 => Self::SulfurBasin,
             31 => Self::PaleGarden,
+            32 => Self::TheEnd,
+            33 => Self::NetherWastes,
             _ => Self::Plains,
         }
     }
@@ -180,6 +185,8 @@ impl BiomeId {
             "lava_river" => Some(Self::LavaRiver),
             "sulfur_basin" => Some(Self::SulfurBasin),
             "pale_garden" => Some(Self::PaleGarden),
+            "the_end" => Some(Self::TheEnd),
+            "nether_wastes" | "nether" => Some(Self::NetherWastes),
             _ => None,
         }
     }
@@ -218,6 +225,8 @@ impl BiomeId {
             Self::LavaRiver => "minecraft:stony_peaks",
             Self::SulfurBasin => "minecraft:swamp",
             Self::PaleGarden => "minecraft:pale_garden",
+            Self::TheEnd => "minecraft:the_end",
+            Self::NetherWastes => "minecraft:nether_wastes",
         }
     }
 
@@ -255,6 +264,8 @@ impl BiomeId {
             Self::LavaRiver => [242, 92, 18],
             Self::SulfurBasin => [218, 198, 56],
             Self::PaleGarden => [116, 126, 120],
+            Self::TheEnd => [106, 76, 147],
+            Self::NetherWastes => [164, 61, 43],
         }
     }
 }
@@ -631,6 +642,35 @@ pub struct UpdateContinentsRequest {
     pub clear_edited_tiles: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BiomeGenerationRule {
+    pub noise_scale: f32,
+    pub noise_intensity: f32,
+    pub river_frequency: f32,
+    pub river_width: f32,
+    pub river_depth: f32,
+    pub river_intensity: f32,
+}
+
+impl Default for BiomeGenerationRule {
+    fn default() -> Self {
+        Self {
+            noise_scale: 1200.0,
+            noise_intensity: 0.0,
+            river_frequency: 1.0,
+            river_width: 1.0,
+            river_depth: 1.0,
+            river_intensity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateBiomeRulesRequest {
+    pub biome_rules: BTreeMap<u16, BiomeGenerationRule>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldConfig {
     pub id: String,
@@ -646,6 +686,8 @@ pub struct WorldConfig {
     pub macro_climate: MacroClimateConfig,
     #[serde(default)]
     pub continental_rules: ContinentalRulesConfig,
+    #[serde(default)]
+    pub biome_rules: BTreeMap<u16, BiomeGenerationRule>,
     pub edited_tiles_count: usize,
 }
 

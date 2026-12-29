@@ -5,7 +5,8 @@ use crate::terrain::{
 };
 use crate::types::{
     AreaOperationRequest, BrushStrokeRequest, CreateWorldRequest, ExportJobStatus,
-    ExportRegionRequest, ExportWorldRequest, UpdateContinentsRequest, ViewportQuery,
+    ExportRegionRequest, ExportWorldRequest, UpdateBiomeRulesRequest, UpdateContinentsRequest,
+    ViewportQuery,
 };
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -33,6 +34,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/worlds", get(list_worlds).post(create_world))
         .route("/api/worlds/:id", get(get_world))
         .route("/api/worlds/:id/continents", put(update_continents))
+        .route("/api/worlds/:id/biome-rules", put(update_biome_rules))
         .route("/api/worlds/:id/overview", get(get_overview))
         .route("/api/worlds/:id/overview.bin", get(get_overview_bin))
         .route("/api/worlds/:id/viewport", get(get_viewport))
@@ -201,6 +203,23 @@ async fn update_continents(
         .unwrap()
         .update_continental_rules(req.continental_rules, clear)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "world": cfg })))
+}
+
+async fn update_biome_rules(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBiomeRulesRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let world = state
+        .world_manager
+        .get_world(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    let cfg = world
+        .lock()
+        .unwrap()
+        .update_biome_rules(req.biome_rules)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
     Ok(Json(json!({ "world": cfg })))
 }
 

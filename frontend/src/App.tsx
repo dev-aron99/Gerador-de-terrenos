@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { AreaOpPanel } from './components/AreaOpPanel';
+import { BiomeRulesPanel } from './components/BiomeRulesPanel';
 import { BrushPanel } from './components/BrushPanel';
 import { ContinentsPanel } from './components/ContinentsPanel';
 import { ContinentStudioModal } from './components/ContinentStudioModal';
@@ -13,6 +14,7 @@ import { WorldMinimap } from './components/WorldMinimap';
 import {
   AreaOperationRequest,
   BIOMES,
+  BiomeGenerationRules,
   BrushTool,
   ContinentalRulesConfig,
   EditorMode,
@@ -56,7 +58,7 @@ export default function App() {
   const [viewportLoading, setViewportLoading] = useState(false);
 
   const [mainView, setMainView] = useState<MainViewMode>('local_3d');
-  const [worldVerticalScale, setWorldVerticalScale] = useState(14);
+  const [worldVerticalScale, setWorldVerticalScale] = useState(1);
   const [viewLayer, setViewLayer] = useState<ViewLayer>('biome');
   const [showVegetation, setShowVegetation] = useState(true);
   const [showWireframe, setShowWireframe] = useState(false);
@@ -64,7 +66,7 @@ export default function App() {
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [applyTrigger, setApplyTrigger] = useState(0);
   const [editorMode, setEditorMode] = useState<EditorMode>('select_rect');
-  const [activeTab, setActiveTab] = useState<'area' | 'brush' | 'continents'>('area');
+  const [activeTab, setActiveTab] = useState<'area' | 'brush' | 'continents' | 'biomes'>('area');
 
   // Continental rules state
   const [draftRules, setDraftRules] = useState<ContinentalRulesConfig>({
@@ -72,6 +74,7 @@ export default function App() {
     ocean_margin: 1800,
     continents: [],
   });
+  const [draftBiomeRules, setDraftBiomeRules] = useState<BiomeGenerationRules>({});
   const [selectedContinentId, setSelectedContinentId] = useState<string | null>(null);
   const [pickingContinentId, setPickingContinentId] = useState<string | null>(null);
   const [editingContinentId, setEditingContinentId] = useState<string | null>(null);
@@ -120,9 +123,10 @@ export default function App() {
   const world3dGrid = useMemo<ViewportGridResponse | null>(() => {
     if (!overview || !activeWorld) return null;
     const half = overview.size_blocks * 0.5;
+    const firstSampleOffset = overview.blocks_per_cell * 0.5;
     return {
-      origin_x: Math.round(-half),
-      origin_z: Math.round(-half),
+      origin_x: -half + firstSampleOffset,
+      origin_z: -half + firstSampleOffset,
       step: overview.blocks_per_cell,
       width: overview.grid_size,
       depth: overview.grid_size,
@@ -149,6 +153,7 @@ export default function App() {
           setDraftRules(
             list[0].continental_rules ?? { enabled: false, ocean_margin: 1800, continents: [] }
           );
+          setDraftBiomeRules(list[0].biome_rules ?? {});
           await refreshWorldData(list[0].id, 0, 0, 256, 2);
         }
       } catch (e) {
@@ -204,6 +209,24 @@ export default function App() {
       );
     } catch (e) {
       setStatusMsg(`Erro continentes: ${e instanceof Error ? e.message : e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApplyBiomeRules = async (rules: BiomeGenerationRules) => {
+    if (!activeWorld) return;
+    setBusy(true);
+    setStatusMsg('Aplicando regras de formação dos biomas...');
+    try {
+      const updated = await api.updateBiomeRules(activeWorld.id, rules);
+      setActiveWorld(updated);
+      setWorlds((prev) => prev.map((world) => (world.id === updated.id ? updated : world)));
+      setDraftBiomeRules(updated.biome_rules);
+      await refreshWorldData(updated.id);
+      setStatusMsg('Regras dos biomas aplicadas ao terreno procedural.');
+    } catch (e) {
+      setStatusMsg(`Erro nas regras dos biomas: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -424,6 +447,7 @@ export default function App() {
     const created = await api.createWorld(payload);
     setWorlds((prev) => [...prev, created]);
     setActiveWorld(created);
+    setDraftBiomeRules(created.biome_rules ?? {});
     setSelection(null);
     setCenterX(0);
     setCenterZ(0);
@@ -452,6 +476,7 @@ export default function App() {
                 setDraftRules(
                   found.continental_rules ?? { enabled: false, ocean_margin: 1800, continents: [] }
                 );
+                setDraftBiomeRules(found.biome_rules ?? {});
                 setSelection(null);
                 await refreshWorldData(found.id, 0, 0, viewportRadius, lodStep);
               }
@@ -732,11 +757,12 @@ export default function App() {
 
           {mainView === 'world_3d' && (
             <div className="absolute top-3 right-3 z-20 flex items-center gap-2 rounded-lg bg-slate-900/90 border border-amber-500/40 px-3 py-1.5 text-xs backdrop-blur">
-              <span className="text-amber-300 font-medium">Relevo 50k: {worldVerticalScale}×</span>
+              <span className="text-amber-300 font-medium">Relevo 50k: {worldVerticalScale.toFixed(1)}×</span>
               <input
                 type="range"
-                min={2}
-                max={30}
+                min={0.5}
+                max={4}
+                step={0.1}
                 value={worldVerticalScale}
                 onChange={(e) => setWorldVerticalScale(Number(e.target.value))}
                 className="w-24 accent-amber-400"
@@ -763,7 +789,7 @@ export default function App() {
               continents={draftRules.continents}
               continentsEnabled={draftRules.enabled}
               selectedContinentId={selectedContinentId}
-              activeTab={activeTab}
+              activeTab={activeTab === 'biomes' ? 'area' : activeTab}
               onSelectionChange={setSelection}
               onMoveContinent={(id, wx, wz) => {
                 setDraftRules((prev) => ({
@@ -808,7 +834,7 @@ export default function App() {
 
         {/* Right Inspector: Area Operations, Brushes & Continental Rules */}
         <aside className="w-80 shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col min-h-0">
-          <div className="grid grid-cols-3 border-b border-slate-800 text-[11px] font-semibold">
+          <div className="grid grid-cols-4 border-b border-slate-800 text-[10px] font-semibold">
             <button
               onClick={() => {
                 setActiveTab('area');
@@ -847,6 +873,19 @@ export default function App() {
               }`}
             >
               Continentes
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('biomes');
+                setEditorMode('navigate');
+              }}
+              className={`py-2.5 border-b-2 transition ${
+                activeTab === 'biomes'
+                  ? 'border-violet-400 text-violet-300 bg-slate-900'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Biomas
             </button>
           </div>
 
@@ -888,7 +927,7 @@ export default function App() {
                 noiseType={brushNoiseType}
                 setNoiseType={setBrushNoiseType}
               />
-            ) : (
+            ) : activeTab === 'continents' ? (
               <ContinentsPanel
                 worldSizeBlocks={activeWorld?.size_blocks ?? 50000}
                 worldMaxY={activeWorld?.max_y ?? 384}
@@ -905,6 +944,13 @@ export default function App() {
                   setSelectedContinentId(c.id);
                   setEditingContinentId(c.id);
                 }}
+              />
+            ) : (
+              <BiomeRulesPanel
+                rules={draftBiomeRules}
+                setRules={setDraftBiomeRules}
+                busy={busy}
+                onApply={handleApplyBiomeRules}
               />
             )}
           </div>
@@ -947,7 +993,15 @@ export default function App() {
           <ContinentStudioModal
             continent={targetContinent}
             busy={busy}
-            onClose={() => setEditingContinentId(null)}
+            onClose={(updatedRule) => {
+              setDraftRules((prev) => ({
+                ...prev,
+                continents: prev.continents.map((c) =>
+                  c.id === updatedRule.id ? updatedRule : c
+                ),
+              }));
+              setEditingContinentId(null);
+            }}
             onSave={async (updatedRule, dive3d) => {
               const nextRules: ContinentalRulesConfig = {
                 ...draftRules,

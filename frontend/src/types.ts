@@ -8,6 +8,17 @@ export interface MacroClimateConfig {
   moisture_bias: number;
 }
 
+export interface BiomeGenerationRule {
+  noise_scale: number;
+  noise_intensity: number;
+  river_frequency: number;
+  river_width: number;
+  river_depth: number;
+  river_intensity: number;
+}
+
+export type BiomeGenerationRules = Record<string, BiomeGenerationRule>;
+
 export type ContinentClimate =
   | 'auto'
   | 'temperate'
@@ -97,6 +108,7 @@ export interface WorldConfig {
   sea_level: number;
   macro_climate: MacroClimateConfig;
   continental_rules: ContinentalRulesConfig;
+  biome_rules: BiomeGenerationRules;
   edited_tiles_count: number;
 }
 
@@ -290,6 +302,8 @@ export const BIOMES: BiomeMeta[] = [
   { id: 29, key: 'lava_river', label: 'Rio / Lago de Lava', rgb: [242, 92, 18] },
   { id: 30, key: 'sulfur_basin', label: 'Vale de Enxofre', rgb: [218, 198, 56] },
   { id: 31, key: 'pale_garden', label: 'Pale Garden', rgb: [116, 126, 120] },
+  { id: 32, key: 'the_end', label: 'The End', rgb: [106, 76, 147] },
+  { id: 33, key: 'nether_wastes', label: 'Nether (Planícies do Nether)', rgb: [164, 61, 43] },
 ];
 
 export const MATERIALS = [

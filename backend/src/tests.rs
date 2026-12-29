@@ -1,16 +1,21 @@
 use crate::api::cleanup_exports_dir;
 use crate::mca::{build_export_manifest, build_region_mca, export_world_zip};
-use crate::noise::{sample_macro_column, sample_noise_spec};
+use crate::noise::{
+    sample_macro_column, sample_macro_column_with_biome_rules, sample_noise_spec,
+};
 use crate::terrain::{
-    TileData, WorldManager, apply_area_operation, encode_viewport_bin_gz, query_viewport_grid,
+    TileData, WorldManager, apply_area_operation, apply_brush_stroke, encode_viewport_bin_gz,
+    query_viewport_grid,
 };
 use crate::types::{
-    AreaOperationRequest, BiomeId, BlendMode, ContinentClimate, ContinentRule,
-    ContinentalRulesConfig, CreateWorldRequest, ExportWorldRequest, HeightClampMode, MaterialId,
-    NoiseOpSpec, NoiseType, SelectionMaskSpec, SelectionShape, UndergroundConfig, ViewportQuery,
-    decode_b64, encode_b64,
+    AreaOperationRequest, BiomeGenerationRule, BiomeId, BlendMode, BrushStrokeRequest, BrushTool,
+    ContinentClimate, ContinentRule, ContinentalRulesConfig, CreateWorldRequest,
+    ExportWorldRequest, FalloffCurve, HeightClampMode, MacroClimateConfig, MaterialId, NoiseOpSpec,
+    NoiseType, SelectionMaskSpec, SelectionShape, UndergroundConfig, ViewportQuery, decode_b64,
+    encode_b64,
 };
 use flate2::read::{GzDecoder, ZlibDecoder};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -19,6 +24,181 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn test_end_and_nether_biome_ids_round_trip() {
+    for (name, biome) in [
+        ("the_end", BiomeId::TheEnd),
+        ("nether", BiomeId::NetherWastes),
+        ("nether_wastes", BiomeId::NetherWastes),
+    ] {
+        assert_eq!(BiomeId::from_name(name), Some(biome));
+        assert_eq!(BiomeId::from_u16(biome as u16), biome);
+    }
+    assert_eq!(BiomeId::TheEnd.mc_id(), "minecraft:the_end");
+    assert_eq!(BiomeId::NetherWastes.mc_id(), "minecraft:nether_wastes");
+}
+
+#[test]
+fn test_erosion_brush_transfers_sediment_without_raising_the_peak() {
+    let dir = temp_dir("erosion_brush");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "Erosion".to_string(),
+            seed: Some(42),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: None,
+        })
+        .unwrap();
+    let world_arc = mgr.get_world(&cfg.id).unwrap();
+    let mut world = world_arc.lock().unwrap();
+    let mut tile = world.clone_tile(0, 0).unwrap();
+    tile.heights.fill(64.0);
+    let center = 256 * 512 + 256;
+    tile.heights[center] = 100.0;
+    world.commit_tile(tile).unwrap();
+
+    apply_brush_stroke(
+        &mut world,
+        &BrushStrokeRequest {
+            tool: BrushTool::Erode,
+            x: 256.0,
+            z: 256.0,
+            radius: 3.0,
+            strength: 4.0,
+            falloff: FalloffCurve::Smooth,
+            target_height: None,
+            max_height_limit: None,
+            min_height_limit: None,
+            value: None,
+            biome: None,
+            material: None,
+            noise: None,
+        },
+    )
+    .unwrap();
+
+    let result = world.clone_tile(0, 0).unwrap();
+    assert!(result.heights[center] < 100.0);
+    assert!(result.heights[center - 1] > 64.0);
+    assert!(result.heights[center + 1] > 64.0);
+    let before = 100.0 + 4.0 * 64.0;
+    let after = result.heights[center]
+        + result.heights[center - 1]
+        + result.heights[center + 1]
+        + result.heights[center - 512]
+        + result.heights[center + 512];
+    assert!((after - before).abs() < 0.001);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_biome_generation_rule_changes_procedural_terrain() {
+    let macro_climate = MacroClimateConfig::default();
+    let continents = ContinentalRulesConfig::default();
+    let mut changed_terrain = false;
+
+    'search: for z in (-1800..=1800).step_by(240) {
+        for x in (-1800..=1800).step_by(240) {
+            let base = sample_macro_column(
+                x,
+                z,
+                8317,
+                62,
+                -64,
+                384,
+                &macro_climate,
+                &continents,
+            );
+            if base.biome as u16 > BiomeId::SnowySlopes as u16 {
+                continue;
+            }
+
+            let mut rules = BTreeMap::new();
+            rules.insert(
+                base.biome as u16,
+                BiomeGenerationRule {
+                    noise_scale: 360.0,
+                    noise_intensity: 48.0,
+                    ..BiomeGenerationRule::default()
+                },
+            );
+            let modified = sample_macro_column_with_biome_rules(
+                x,
+                z,
+                8317,
+                62,
+                -64,
+                384,
+                &macro_climate,
+                &continents,
+                &rules,
+            );
+            if (modified.height - base.height).abs() > 0.1 {
+                changed_terrain = true;
+                break 'search;
+            }
+        }
+    }
+
+    assert!(changed_terrain, "Expected a biome-specific noise rule to alter terrain");
+}
+
+#[test]
+fn test_biome_generation_rules_persist_with_world_config() {
+    let dir = temp_dir("biome_rules");
+    let mgr = WorldManager::new(dir.clone()).unwrap();
+    let cfg = mgr
+        .create_world(CreateWorldRequest {
+            name: "BiomeRules".to_string(),
+            seed: Some(42),
+            size_blocks: Some(50_000),
+            min_y: Some(-64),
+            max_y: Some(384),
+            sea_level: Some(62),
+            macro_climate: None,
+            continental_rules: None,
+        })
+        .unwrap();
+    let mut rules = BTreeMap::new();
+    rules.insert(
+        BiomeId::Plains as u16,
+        BiomeGenerationRule {
+            noise_scale: 640.0,
+            noise_intensity: 18.0,
+            river_frequency: 1.5,
+            river_width: 1.2,
+            river_depth: 0.8,
+            river_intensity: 1.4,
+        },
+    );
+    let world_arc = mgr.get_world(&cfg.id).unwrap();
+    world_arc
+        .lock()
+        .unwrap()
+        .update_biome_rules(rules)
+        .unwrap();
+
+    let reopened = WorldManager::new(dir.clone()).unwrap();
+    let reopened_world = reopened.get_world(&cfg.id).unwrap();
+    let restored = reopened_world
+        .lock()
+        .unwrap()
+        .config
+        .biome_rules[&(BiomeId::Plains as u16)]
+        .clone();
+    assert_eq!(restored.noise_scale, 640.0);
+    assert_eq!(restored.river_frequency, 1.5);
+    assert_eq!(restored.river_intensity, 1.4);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

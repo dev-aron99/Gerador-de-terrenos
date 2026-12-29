@@ -1,6 +1,8 @@
-use crate::noise::{classify_column, sample_macro_column, sample_noise_spec};
+use crate::noise::{
+    classify_column, sample_macro_column_with_biome_rules, sample_noise_spec,
+};
 use crate::types::{
-    AreaOperationRequest, BiomeId, BlendMode, BrushStrokeRequest, BrushTool,
+    AreaOperationRequest, BiomeId, BiomeGenerationRule, BlendMode, BrushStrokeRequest, BrushTool,
     ContinentalRulesConfig, CreateWorldRequest, FalloffCurve, HeightClampMode, MacroClimateConfig,
     MaterialId, OverviewResponse, SelectionShape, TILE_SIZE, ViewportGridResponse, ViewportQuery,
     WorldConfig,
@@ -11,7 +13,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use lru::LruCache;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
@@ -62,7 +64,7 @@ impl TileData {
                 let mut w = Vec::with_capacity(TILE_SIZE);
                 for lx in 0..TILE_SIZE {
                     let wx = base_x + lx as i32;
-                    let col = sample_macro_column(
+                    let col = sample_macro_column_with_biome_rules(
                         wx,
                         wz,
                         cfg.seed,
@@ -71,6 +73,7 @@ impl TileData {
                         cfg.max_y,
                         &cfg.macro_climate,
                         &cfg.continental_rules,
+                        &cfg.biome_rules,
                     );
                     h.push(col.height);
                     t.push(col.temperature);
@@ -337,6 +340,27 @@ impl WorldInstance {
         self.save_config()?;
         Ok(self.config.clone())
     }
+
+    pub fn update_biome_rules(
+        &mut self,
+        mut rules: BTreeMap<u16, BiomeGenerationRule>,
+    ) -> Result<WorldConfig> {
+        if rules.keys().any(|biome_id| *biome_id > BiomeId::NetherWastes as u16) {
+            return Err(anyhow!("Invalid biome ID in generation rules"));
+        }
+        for rule in rules.values_mut() {
+            rule.noise_scale = rule.noise_scale.clamp(64.0, 20_000.0);
+            rule.noise_intensity = rule.noise_intensity.clamp(0.0, 64.0);
+            rule.river_frequency = rule.river_frequency.clamp(0.0, 4.0);
+            rule.river_width = rule.river_width.clamp(0.0, 4.0);
+            rule.river_depth = rule.river_depth.clamp(0.0, 4.0);
+            rule.river_intensity = rule.river_intensity.clamp(0.0, 4.0);
+        }
+        self.config.biome_rules = rules;
+        self.tile_cache.clear();
+        self.save_config()?;
+        Ok(self.config.clone())
+    }
 }
 
 pub struct WorldManager {
@@ -440,6 +464,7 @@ impl WorldManager {
             sea_level: req.sea_level.unwrap_or(62),
             macro_climate: req.macro_climate.unwrap_or_else(MacroClimateConfig::default),
             continental_rules,
+            biome_rules: BTreeMap::new(),
             edited_tiles_count: 0,
         };
 
@@ -546,7 +571,7 @@ pub fn compute_world_overview(world: &mut WorldInstance, grid_size: usize) -> Re
                     b_row.push(tile.biomes[idx]);
                     v_row.push(tile.vegetation[idx]);
                 } else {
-                    let col = sample_macro_column(
+                    let col = sample_macro_column_with_biome_rules(
                         wx,
                         wz,
                         cfg.seed,
@@ -555,6 +580,7 @@ pub fn compute_world_overview(world: &mut WorldInstance, grid_size: usize) -> Re
                         cfg.max_y,
                         &cfg.macro_climate,
                         &cfg.continental_rules,
+                        &cfg.biome_rules,
                     );
                     h_row.push(col.height);
                     t_row.push(col.temperature);
@@ -649,7 +675,7 @@ pub fn query_viewport_grid(world: &mut WorldInstance, q: &ViewportQuery) -> Resu
                     mat_row.push(tile.materials[tidx]);
                     w_row.push(tile.water_levels[tidx]);
                 } else {
-                    let col = sample_macro_column(
+                    let col = sample_macro_column_with_biome_rules(
                         wx,
                         wz,
                         cfg.seed,
@@ -658,6 +684,7 @@ pub fn query_viewport_grid(world: &mut WorldInstance, q: &ViewportQuery) -> Resu
                         cfg.max_y,
                         &cfg.macro_climate,
                         &cfg.continental_rules,
+                        &cfg.biome_rules,
                     );
                     h_row.push(col.height);
                     t_row.push(col.temperature);
@@ -1486,16 +1513,7 @@ pub fn apply_brush_stroke(
                     }
                 }
                 BrushTool::Erode => {
-                    // Thermal talus relaxation + valley smoothing
-                    let neighbors = [buf_h[idx - 1], buf_h[idx + 1], buf_h[idx - w], buf_h[idx + w]];
-                    let min_n = neighbors.iter().copied().fold(f32::INFINITY, f32::min);
-                    let avg_n = neighbors.iter().sum::<f32>() * 0.25;
-                    let talus = 1.25;
-                    if h - min_n > talus {
-                        h = lerp(h, avg_n - 0.15, (falloff * strength * 0.18).clamp(0.0, 0.85));
-                    } else {
-                        h = lerp(h, avg_n, (falloff * strength * 0.08).clamp(0.0, 0.5));
-                    }
+                    // Erosion is applied as a conservative sediment transfer below.
                 }
                 BrushTool::PaintTemp => {
                     let target = stroke.value.unwrap_or(0.8);
@@ -1544,6 +1562,64 @@ pub fn apply_brush_stroke(
             }
             h = h.clamp(world_min_y, world_max_y);
             tile.heights[tidx] = h;
+        }
+    }
+
+    if matches!(stroke.tool, BrushTool::Erode) {
+        let mut erosion_delta = vec![0.0_f32; w * d];
+        let talus = 1.25_f32;
+
+        for gz in 1..(d - 1) {
+            let wz = min_z + gz as i32;
+            for gx in 1..(w - 1) {
+                let wx = min_x + gx as i32;
+                let dx = wx as f64 - stroke.x;
+                let dz = wz as f64 - stroke.z;
+                let dist = (dx * dx + dz * dz).sqrt() as f32;
+                if dist > r {
+                    continue;
+                }
+                let falloff = eval_falloff(dist / r, stroke.falloff);
+                let idx = gz * w + gx;
+                let h = buf_h[idx];
+                let neighbors = [idx - 1, idx + 1, idx - w, idx + w];
+                let excesses = neighbors.map(|ni| (h - buf_h[ni] - talus).max(0.0));
+                let total_excess = excesses.iter().sum::<f32>();
+                if total_excess <= 0.0 {
+                    continue;
+                }
+
+                let transfer = (total_excess * 0.25).min(strength * 0.08) * falloff;
+                erosion_delta[idx] -= transfer;
+                for (neighbor, excess) in neighbors.into_iter().zip(excesses) {
+                    if excess > 0.0 {
+                        erosion_delta[neighbor] += transfer * excess / total_excess;
+                    }
+                }
+            }
+        }
+
+        for gz in 1..(d - 1) {
+            let wz = min_z + gz as i32;
+            let (tz, lz) = block_to_tile_coord(wz);
+            for gx in 1..(w - 1) {
+                let delta = erosion_delta[gz * w + gx];
+                if delta == 0.0 {
+                    continue;
+                }
+                let wx = min_x + gx as i32;
+                let (tx, lx) = block_to_tile_coord(wx);
+                let tidx = lz * TILE_SIZE + lx;
+                let tile = tiles_map.get_mut(&(tx, tz)).unwrap();
+                let mut height = buf_h[gz * w + gx] + delta;
+                if let Some(max_lim) = stroke.max_height_limit {
+                    height = height.min(max_lim);
+                }
+                if let Some(min_lim) = stroke.min_height_limit {
+                    height = height.max(min_lim);
+                }
+                tile.heights[tidx] = height.clamp(world_min_y, world_max_y);
+            }
         }
     }
 
